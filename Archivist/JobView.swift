@@ -44,7 +44,6 @@ struct JobView: View {
     }
 
     @State private var showingSettings = false
-    @State private var showingProblems = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -76,37 +75,8 @@ struct JobView: View {
                 .transition(.opacity)
             }
         }
-        .overlay {
-            if showingProblems {
-                GeometryReader { g in
-                    ZStack {
-                        Color.black.opacity(0.35).ignoresSafeArea().contentShape(Rectangle())
-                            .onTapGesture { showingProblems = false }
-                        VStack(alignment: .leading, spacing: 14) {
-                            HStack {
-                                Emoji(name: "warning", size: 22)
-                                Text("Not copied").font(Typeface.title(20)).foregroundStyle(Palette.ink)
-                                Spacer()
-                                Button { showingProblems = false } label: { Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)) }
-                                    .buttonStyle(.plain).foregroundStyle(Palette.soft)
-                            }
-                            Problems(list: runner.problems)
-                        }
-                        .padding(24)
-                        .frame(width: SettingsSheet.width).frame(maxHeight: min(420, g.size.height - 32))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .background(Palette.ground)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .shadow(color: .black.opacity(0.25), radius: 20, y: 6)
-                    }
-                    .frame(width: g.size.width, height: g.size.height)
-                }
-                .transition(.opacity)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .showProblems)) { _ in showingProblems = true }
+
         .animation(.easeOut(duration: 0.15), value: showingSettings)
-        .animation(.easeOut(duration: 0.15), value: showingProblems)
         .onReceive(NotificationCenter.default.publisher(for: .showSettings)) { _ in showingSettings = true }
         .onExitCommand { showingSettings = false }
         .onChange(of: refreshKey, initial: true) { kick(resume: true) }
@@ -350,7 +320,7 @@ struct JobView: View {
         Access.shared.touch([path])   // a removable or network drive asks now, while the person is here
         edit { j in
             j.destination = path
-            j.lastStart = nil; j.lastSkipped = [:]; j.lastGood = nil; j.lastBytes = nil   // the last backup belongs to the old destination
+            j.lastStart = nil; j.lastSkipped = [:]; j.lastProblems = [:]; j.lastGood = nil; j.lastBytes = nil   // the last backup belongs to the old destination
             if !j.lookChosen { let l = Contrast.look(for: path, pool: Job.icons); j.icon = l.icon; j.color = l.color }
         }
     }
@@ -393,13 +363,6 @@ struct SourcesPane: View {
                         .foregroundStyle(needed <= free ? Palette.soft : Palette.warn)
                         .lineLimit(1)
                         .offset(y: 1.5)
-                }
-                // Something wasn't copied: a click opens the list. Files that only could not be read are
-                // named by the source row's info dot instead; a warning for them read as a failure.
-                let unreadable = view.runner.finished?.skipped.values.reduce(0) { $0 + $1.count } ?? 0
-                if !view.runner.running && view.runner.problems.count > unreadable {
-                    Button { NotificationCenter.default.post(name: .showProblems, object: nil) } label: { Emoji(name: "warning", size: 16) }
-                        .buttonStyle(.plain).help("Some files weren't copied").offset(y: 1.5)
                 }
                 if needed > 0 { Spacer() }
                 if !job.sources.isEmpty {
@@ -482,7 +445,7 @@ struct SourceRow: View {
                 Text(s.name).font(Typeface.text(15, .semibold)).foregroundStyle(Palette.ink.opacity(s.skip ? 0.5 : 1))
                 HStack(spacing: 5) {
                     Text(status).font(Typeface.text(12.5)).foregroundStyle(statusColor).lineLimit(1)
-                    if let q = settled { InfoDot(live: q.live, unreadable: q.unreadable) }
+                    if !leftOut.isEmpty { InfoDot(title: settled != nil ? "Everything else is backed up." : "From the last backup", groups: leftOut) }
                 }
             }
             Spacer(minLength: 8)
@@ -522,6 +485,19 @@ struct SourceRow: View {
     /// files an app keeps open, like logs and databases) or could not be read last time. Then the
     /// folder is backed up, and saying "not backed up yet" in red read as a failure (Helios, 2026-11-28).
     private var settled: (live: [String], unreadable: [String])? { SourceRow.settled(job: view.job, source: source, survey: survey) }
+    /// Everything the last backup left out of this folder, in one place, the ⓘ (Helios: a warning
+    /// triangle beside it said the same thing twice, louder): in use and unreadable files when they
+    /// are all that is left, and the run's other problems here (icons, files deleted meanwhile).
+    private var leftOut: [FileGroup] {
+        let q = settled
+        let unreadable = Set(q?.unreadable ?? view.job.lastSkipped[source.id.uuidString] ?? [])
+        let problems = (view.job.lastProblems[source.id.uuidString] ?? []).filter { p in
+            !unreadable.contains { p.hasPrefix("copy " + $0 + ": ") }   // already named as unreadable
+        }
+        let sorted = ProblemWords.groups(problems)
+        return InfoCard.groups(live: q?.live ?? [], unreadable: q?.unreadable ?? []) + sorted.groups
+            + sorted.other.map { FileGroup(sentence: $0, paths: []) }
+    }
 
     static func settled(job: Job, source: Source, survey: Survey?) -> (live: [String], unreadable: [String])? {
         guard let v = survey, v.compared, v.destinationExists, v.toCopy > 0, v.toRetire == 0, v.pending.count == v.toCopy,
@@ -938,19 +914,6 @@ func quiet() {
 
 func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
 
-struct Problems: View {
-    let list: [String]
-    var body: some View {
-        let sorted = ProblemWords.groups(list)
-        let fda = list.contains { $0.contains("Operation not permitted") }
-        VStack(alignment: .leading, spacing: 8) {
-            InfoCard(title: "Everything else is backed up.", groups: sorted.groups,
-                     note: fda ? "Some folders need Full Disk Access: Settings, then Permissions." : nil)
-            ForEach(sorted.other.prefix(5), id: \.self) { Text($0).font(Typeface.text(12)).foregroundStyle(Palette.soft).fixedSize(horizontal: false, vertical: true) }
-        }
-    }
-}
-
 /// File-change events for some folders, as an async stream (FSEvents, 1.5 s latency).
 enum FolderWatch {
     final class Box { let c: AsyncStream<Void>.Continuation; init(_ c: AsyncStream<Void>.Continuation) { self.c = c } }
@@ -1315,22 +1278,20 @@ struct ScheduleChooser: View {
 
 extension Notification.Name {
     static let showSettings = Notification.Name("ArchivistShowSettings")
-    static let showProblems = Notification.Name("ArchivistShowProblems")
 }
 
 /// A small ⓘ beside a status: what was left out, in plain words, and the files on request.
 struct InfoDot: View {
-    let live: [String]
-    let unreadable: [String]
+    let title: String
+    let groups: [FileGroup]
     @State private var open = false
 
     var body: some View {
-        let groups = InfoCard.groups(live: live, unreadable: unreadable)
         Button { open.toggle() } label: { Image(systemName: "info.circle").font(.system(size: 12)) }
             .buttonStyle(.plain).foregroundStyle(Palette.soft)
             .help(groups.map(\.sentence).joined(separator: " "))
             // A sheet, not a popover: a popover hung below the row and the open file list ran out of the window.
-            .sheet(isPresented: $open) { InfoCard(title: "Everything else is backed up.", groups: groups, onDone: { open = false }) }
+            .sheet(isPresented: $open) { InfoCard(title: title, groups: groups, onDone: { open = false }) }
     }
 }
 

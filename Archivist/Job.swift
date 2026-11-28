@@ -80,6 +80,7 @@ struct Job: Codable, Identifiable, Hashable {
     var lastStart: Date?                             // when the last finished backup started: files changed after it are live, not missed
     var lastGood: Date?                              // when the last backup that ran to its end finished: "Last backup", with lastBytes
     var lastSkipped: [String: [String]] = [:]        // source id → files the last backup could not read (bounded at 200 each)
+    var lastProblems: [String: [String]] = [:]       // source id → the last backup's other problems there (bounded at 200 each)
     var icon: String = Job.icons.randomElement()!   // a picture per backup, so a glance tells them apart
     var color: String = Nippon.colors.randomElement()!.hex
     var lookChosen = false                           // picked by hand in Settings: then it never follows the destination
@@ -157,6 +158,7 @@ struct Job: Codable, Identifiable, Hashable {
         lastStart = try c.decodeIfPresent(Date.self, forKey: .lastStart)
         lastGood = try c.decodeIfPresent(Date.self, forKey: .lastGood)
         lastSkipped = try c.decodeIfPresent([String: [String]].self, forKey: .lastSkipped) ?? [:]
+        lastProblems = try c.decodeIfPresent([String: [String]].self, forKey: .lastProblems) ?? [:]
         schedule = (try? c.decodeIfPresent(Schedule.self, forKey: .schedule)) ?? .byHand   // older shapes fall back
         destinationKind = try c.decodeIfPresent(DriveKind.self, forKey: .destinationKind)
         keepDeleted = try c.decodeIfPresent(Bool.self, forKey: .keepDeleted) ?? true
@@ -303,6 +305,7 @@ final class JobStore {
             guard let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
             var j = self.jobs[i]
             j.lastResult = summary; j.lastState = state; j.lastPast = past ?? j.lastPast
+            for (k, v) in self.runner(for: id).sourceProblems { j.lastProblems[k] = v.isEmpty ? nil : v }   // the sources this run reached
             // A disconnected drive or a run with nothing copied because every source failed is not a
             // backup done: its schedule tries again. A Stop is a choice, and counts.
             if !(state.hasSuffix("disconnected") || self.runner(for: id).allFailed) { j.lastRun = Date() }
@@ -466,6 +469,7 @@ final class Runner {
     var currentSourceID: Source.ID?
     @ObservationIgnored var prune: (root: String, stamp: String)?   // the store tidies earlier versions after the run
     @ObservationIgnored var allFailed = false
+    @ObservationIgnored var sourceProblems: [String: [String]] = [:]   // per source id, for each folder's ⓘ
     var doneSources: Set<Source.ID> = []
     var plannedFiles = 0
     var plannedSmall = 0
@@ -564,6 +568,7 @@ final class Runner {
             var past: String?
             var problems: [String] = []
             var skipped: [String: [String]] = [:]
+            var perSource: [String: [String]] = [:]
             var inUse = 0
             var stopped = false, failed = false, sourceGone = false
             // The destination drive gone (unplugged, asleep): stop, and say that once, not per file.
@@ -621,6 +626,7 @@ final class Runner {
                     problems += r.problems
                     if r.sourceGone { sourceGone = true; DevLog.write("source disconnected: \(source.name)") }
                     if !r.failed.isEmpty { skipped[source.id.uuidString] = Array(r.failed.prefix(200)) }
+                    perSource[source.id.uuidString] = Array(r.problems.prefix(200))
                     inUse += r.inUse.count
                     stopped = r.stopped
                 } catch {
@@ -662,6 +668,7 @@ final class Runner {
                 }
                 ProcessInfo.processInfo.endActivity(awake)
                 self.prune = pruneNow
+                self.sourceProblems = perSource
                 self.allFailed = everyFailed
                 self.problems = problems
                 self.finished = stopped || self.stopRequested || gone || failed ? nil : (self.started, skipped)
