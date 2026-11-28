@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// How wide each lane runs, from the two drives (measured: SSDs gain from parallel small-file copies, spinning disks don't).
 public struct Lanes: Sendable, Equatable {
@@ -582,16 +583,7 @@ public final class Engine {
             // The ones copyfile keeps: names macOS marks as not-for-copies (com.apple.macl…) are left.
             guard xattr_preserve_for_intent(name, UInt32(XATTR_OPERATION_INTENT_COPY)) != 0 else { continue }
             if name == XATTR_RESOURCEFORK_NAME {
-                var pos: UInt32 = 0, ok = true
-                while true {
-                    let got = getxattr(s, name, &buf, piece, pos, XATTR_NOFOLLOW)
-                    if got < 0 { ok = false; break }
-                    if got == 0 { break }   // a fork of exactly n pieces: nothing after the last
-                    if setxattr(t, name, buf, got, pos, XATTR_NOFOLLOW) != 0 { ok = false; break }
-                    if got < piece { break }
-                    pos += UInt32(got)
-                }
-                if !ok { failed.append(name) }
+                if let why = copyResourceFork(from: s, to: t) { failed.append(name + " (" + why + ")") }
             } else {
                 let size = getxattr(s, name, nil, 0, 0, XATTR_NOFOLLOW)
                 var value = [UInt8](repeating: 0, count: max(size, 0))
@@ -600,6 +592,46 @@ public final class Engine {
             }
         }
         return failed
+    }
+
+    /// A resource fork (a folder icon's picture lives in its `Icon\r` file's) three ways, the first
+    /// that works: pieces of 64, 16, then 4 KB by position; then the fork read as a plain stream
+    /// through `..namedfork/rsrc`, another road through the SMB client. Every folder icon failed
+    /// over SMB from a Mac on WiFi (the Mini pulling the laptop, 2026-11-28) though each read fine
+    /// the other way round, so no one way is trusted alone. Failures are logged with their errno.
+    static func copyResourceFork(from s: String, to t: String) -> String? {
+        let name = XATTR_RESOURCEFORK_NAME
+        var why: [String] = []
+        for piece in [64 << 10, 16 << 10, 4 << 10] {
+            removexattr(t, name, XATTR_NOFOLLOW)   // a failed try leaves part of a fork behind
+            var buf = [UInt8](repeating: 0, count: piece), pos: UInt32 = 0, ok = true
+            while true {
+                let got = getxattr(s, name, &buf, piece, pos, XATTR_NOFOLLOW)
+                if got < 0 { why.append("read \(piece / 1024) KB at \(pos): \(String(cString: strerror(errno)))"); ok = false; break }
+                if got == 0 { break }   // a fork of exactly n pieces: nothing after the last
+                if setxattr(t, name, buf, got, pos, XATTR_NOFOLLOW) != 0 { why.append("write at \(pos): \(String(cString: strerror(errno)))"); ok = false; break }
+                if got < piece { break }
+                pos += UInt32(got)
+            }
+            if ok { return nil }
+        }
+        removexattr(t, name, XATTR_NOFOLLOW)
+        let fd = open(s + "/..namedfork/rsrc", O_RDONLY)
+        if fd >= 0 {
+            var data = [UInt8](), buf = [UInt8](repeating: 0, count: 64 << 10), okRead = true
+            while true {
+                let n = read(fd, &buf, buf.count)
+                if n < 0 { why.append("stream read: \(String(cString: strerror(errno)))"); okRead = false; break }
+                if n == 0 { break }
+                data.append(contentsOf: buf[0..<n])
+            }
+            close(fd)
+            if okRead {
+                if data.isEmpty || setxattr(t, name, data, data.count, 0, XATTR_NOFOLLOW) == 0 { return nil }
+                why.append("write whole: \(String(cString: strerror(errno)))")
+            }
+        } else { why.append("stream open: \(String(cString: strerror(errno)))") }
+        return why.joined(separator: "; ")
     }
 
     private func runLane(_ jobs: [Entry], width: Int, cloneOK: Bool) {

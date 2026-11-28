@@ -184,7 +184,7 @@ enum DevControl {
                     row["compared"] = v.compared; row["pending"] = v.pending.count
                 }
                 if let n = store.counted[s.id] { row["counting"] = n }
-                if let q = SourceRow.settled(job: j, source: s, survey: store.surveys[s.id]) { row["settled"] = ["live": q.live, "unreadable": q.unreadable.count] }
+                if let q = SourceRow.settled(job: j, source: s, survey: store.surveys[s.id]) { row["settled"] = ["live": q.live.count, "unreadable": q.unreadable.count] }
                 return row
             }
             if let r, r.running, let o {

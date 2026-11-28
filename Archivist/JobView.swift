@@ -13,12 +13,17 @@ struct JobView: View {
     let jobID: Job.ID
     var runnerOverride: Runner? = nil                  // snapshots
     var runner: Runner { runnerOverride ?? store.runner(for: jobID) }
-    @State var interrupted = false
+    /// The last backup cut off (its run lock left behind): kept in the store, a tab drawn again shows it.
+    var interrupted: Bool { store.interrupted[job.id] ?? false }
     // The walk and its running count live in the store, not the tab: a walk keeps going while
     // another tab is open, and coming back shows its count where it got to (Helios, 2026-11-28).
     var measuring: Bool { store.measuringJobs.contains(job.id) }
+    /// This backup's own folders, for its "Waiting for your OK".
+    var permissionPaths: [String] { job.sources.map(\.readPath) + [job.destination].compactMap { $0 } }
     var counted: [Source.ID: Int] { store.counted }
-    @State var destinationState: DestinationState = .present
+    var presetDestinationState: DestinationState? = nil   // snapshots
+    /// Kept in the store per path: a tab drawn again never shows a missing destination as present.
+    var destinationState: DestinationState { presetDestinationState ?? job.destination.flatMap { store.destinationStates[$0] } ?? .present }
     enum DestinationState { case present, folderMissing, driveMissing }
     var presetDrives: [String: Drive]? = nil           // snapshots
     /// Path → drive and the destination's room, read straight from the store: a tab drawn
@@ -85,8 +90,7 @@ struct JobView: View {
                                 Button { showingProblems = false } label: { Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)) }
                                     .buttonStyle(.plain).foregroundStyle(Palette.soft)
                             }
-                            ScrollView { Problems(list: runner.problems).frame(maxWidth: .infinity, alignment: .leading) }
-                            Text("Files in use were tried again at the end; the next backup copies the rest.").font(Typeface.text(12)).foregroundStyle(Palette.soft)
+                            Problems(list: runner.problems)
                         }
                         .padding(24)
                         .frame(width: SettingsSheet.width).frame(maxHeight: min(420, g.size.height - 32))
@@ -114,7 +118,7 @@ struct JobView: View {
                 guard !preset, let d = job.destination, !runner.running else { continue }
                 let now = await JobView.where_(d)
                 if now != destinationState {
-                    destinationState = now
+                    store.destinationStates[d] = now
                     if now == .present { kick() }   // back again: measure what is there
                 }
             }
@@ -184,11 +188,12 @@ struct JobView: View {
         // A run lock whose process is gone (or is this app, not copying now) = a backup that was cut off.
         let me = getpid()
         let busy = runner.running
-        interrupted = await Task.detached { () -> Bool in
+        store.interrupted[j.id] = await Task.detached { () -> Bool in
             j.sources.contains { s in
+                // The lock's first line is the pid (the second names the Mac that wrote it).
                 guard let t = j.target(for: s),
                       let text = try? String(contentsOfFile: t + "/.archivist/run.lock", encoding: .utf8),
-                      let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+                      let pid = text.split(separator: "\n").first.flatMap({ Int32($0.trimmingCharacters(in: .whitespaces)) }) else { return false }
                 return pid == me ? !busy : kill(pid, 0) != 0 && errno != EPERM
             }
         }.value
@@ -198,6 +203,7 @@ struct JobView: View {
         let store = store, id = job.id
         let turn = store.walkTurn
         let pause: @Sendable () -> Bool = { turn.withLock { $0 } != id }
+        guard !Task.isCancelled else { return }   // replaced while it looked around: the new walk owns the mark
         store.measuringJobs.insert(id)
         defer { if !Task.isCancelled { store.measuringJobs.remove(id) } }
         for s in j.sources {
@@ -257,7 +263,7 @@ struct JobView: View {
             store.spaces[d] = (free: room.0, total: room.1)
         }
         // Is the destination still there? A deleted folder or an unplugged drive must say so.
-        destinationState = await JobView.where_(d)
+        store.destinationStates[d] = await JobView.where_(d)
     }
 
     /// The one way to start a walk: the walk under way for this backup, if any, is cancelled first.
@@ -270,6 +276,12 @@ struct JobView: View {
             return
         }
         store.walks[id]?.task.cancel()
+        // The setup changed since the last finished walk (destination, rules): the rows' old
+        // comparisons no longer hold; they keep their size and say "calculating" until compared.
+        if let walked = store.walkedKey[id], walked != key {
+            for s in job.sources { store.surveys[s.id]?.compared = false }
+            store.walkedKey[id] = nil
+        }
         let token = UUID()
         let task = Task { await refresh(); if store.walks[id]?.token == token { store.walks[id] = nil; store.scheduleWalks() } }
         store.walks[id] = (key, token, task)
@@ -338,7 +350,7 @@ struct JobView: View {
         Access.shared.touch([path])   // a removable or network drive asks now, while the person is here
         edit { j in
             j.destination = path
-            j.lastStart = nil; j.lastSkipped = [:]   // what the last backup found belongs to the old destination
+            j.lastStart = nil; j.lastSkipped = [:]; j.lastGood = nil; j.lastBytes = nil   // the last backup belongs to the old destination
             if !j.lookChosen { let l = Contrast.look(for: path, pool: Job.icons); j.icon = l.icon; j.color = l.color }
         }
     }
@@ -509,20 +521,20 @@ struct SourceRow: View {
     /// Everything still to copy is either live (changed after the last finished backup started:
     /// files an app keeps open, like logs and databases) or could not be read last time. Then the
     /// folder is backed up, and saying "not backed up yet" in red read as a failure (Helios, 2026-11-28).
-    private var settled: (live: Int, unreadable: [String])? { SourceRow.settled(job: view.job, source: source, survey: survey) }
+    private var settled: (live: [String], unreadable: [String])? { SourceRow.settled(job: view.job, source: source, survey: survey) }
 
-    static func settled(job: Job, source: Source, survey: Survey?) -> (live: Int, unreadable: [String])? {
+    static func settled(job: Job, source: Source, survey: Survey?) -> (live: [String], unreadable: [String])? {
         guard let v = survey, v.compared, v.destinationExists, v.toCopy > 0, v.toRetire == 0, v.pending.count == v.toCopy,
               let start = job.lastStart?.timeIntervalSince1970, let end = (job.lastGood ?? job.lastRun)?.timeIntervalSince1970 else { return nil }
         let skipped = Set(job.lastSkipped[source.id.uuidString] ?? [])
-        var live = 0, unreadable: [String] = []
+        var live: [String] = [], unreadable: [String] = []
         for (path, mtime) in v.pending {
             if mtime > end + 2 { return nil }   // changed after the backup ended: a real change, the plain red count
             if skipped.contains(path) { unreadable.append(path) }
-            else if mtime >= start - 2 { live += 1 }   // changed while the backup ran (2 s: dates are rounded)
+            else if mtime >= start - 2 { live.append(path) }   // changed while the backup ran (2 s: dates are rounded)
             else { return nil }   // older than the backup yet not copied: not a live file
         }
-        return (live, unreadable.sorted())
+        return (live.sorted(), unreadable.sorted())
     }
 
 
@@ -754,14 +766,13 @@ struct BottomBar: View {
 
     var body: some View {
         let job = view.job
-        // Each chunk is its source's share of this backup's work (bytes to copy + a per-file cost),
-        // the same measure as its fill, the % and the time left. Until every source is compared, a
-        // plain track instead of made-up chunks.
-        let r0 = view.runner
-        let known = job.sources.filter { !$0.skip }.allSatisfy { view.surveys[$0.id]?.compared == true }
+        // Each chunk is its folder's size, so the bar reads as the folders themselves (Helios: an up-
+        // to-date folder shrank to a sliver when chunks were sized by work to copy). Its fill is that
+        // folder's own progress; the % and the time left count the work. Until every size is known,
+        // a plain track instead of made-up chunks.
+        let known = job.sources.filter { !$0.skip }.allSatisfy { view.surveys[$0.id] != nil }
         let chunks = known ? view.sortedSources.filter { !$0.skip }.reversed().map { s -> (s: Source, b: Double) in
-            let v = view.surveys[s.id]
-            return (s, max(r0.work(files: v?.toCopy ?? 0, bytes: v?.bytesToCopy ?? 0), 1))
+            (s, Double(max(view.surveys[s.id]?.bytes ?? 1, 1)))
         } : []
         let total = max(chunks.reduce(0.0) { $0 + $1.b }, 1)
         TimelineView(.periodic(from: .now, by: view.runner.running && view.runner.remaining(at: .now) == nil ? 0.25 : 1)) { tl in
@@ -838,7 +849,7 @@ struct BottomBar: View {
                         let done = r.finishing || pct >= 100
                         HStack(spacing: 0) {
                             Text(done || estimating ? "" : "~\(Runner.clock(left ?? 0)) left  //  ").frame(maxWidth: .infinity, alignment: .trailing)
-                            Text(Access.shared.anyWaiting ? "Waiting for your OK" : done ? "Finishing…" : estimating ? "Calculating…" : "\(pct)% done").fontWeight(.semibold).fixedSize()
+                            Text(Access.shared.anyWaiting(view.permissionPaths) ? "Waiting for your OK" : done ? "Finishing…" : estimating ? "Calculating…" : "\(pct)% done").fontWeight(.semibold).fixedSize()
                             Text("  //  \(Runner.clock(r.elapsed)) elapsed").frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .font(Typeface.number(12.5)).foregroundStyle(Palette.ink)
@@ -846,7 +857,7 @@ struct BottomBar: View {
                     } else {
                         Text(r.stopping ? "Stopping…"
                              : !(job.ready && view.destinationState == .present) ? " "
-                             : Access.shared.anyWaiting ? Access.message
+                             : Access.shared.anyWaiting(view.permissionPaths) ? Access.message
                              : view.measured ? "Ready to start" : "Calculating…")
                             .font(Typeface.text(12))
                             .foregroundStyle(r.running ? Palette.ink : Palette.soft)
@@ -930,13 +941,12 @@ func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, c
 struct Problems: View {
     let list: [String]
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(list.prefix(8), id: \.self) { Text($0).font(Typeface.text(12)).foregroundStyle(Palette.soft).fixedSize(horizontal: false, vertical: true) }
-            if list.count > 8 { Text("and \(list.count - 8) more").font(Typeface.text(12)).foregroundStyle(Palette.soft) }
-            if list.contains(where: { $0.contains("Operation not permitted") }) {
-                Text("Some folders need Full Disk Access: System Settings → Privacy & Security → Full Disk Access → turn on Archivist.")
-                    .font(Typeface.text(12)).foregroundStyle(Palette.ink).fixedSize(horizontal: false, vertical: true)
-            }
+        let sorted = ProblemWords.groups(list)
+        let fda = list.contains { $0.contains("Operation not permitted") }
+        VStack(alignment: .leading, spacing: 8) {
+            InfoCard(title: "Everything else is backed up.", groups: sorted.groups,
+                     note: fda ? "Some folders need Full Disk Access: Settings, then Permissions." : nil)
+            ForEach(sorted.other.prefix(5), id: \.self) { Text($0).font(Typeface.text(12)).foregroundStyle(Palette.soft).fixedSize(horizontal: false, vertical: true) }
         }
     }
 }
@@ -1108,6 +1118,7 @@ struct SettingsSheet: View {
                 Divider()
                 HStack {
                     Button("Delete this backup…", role: .destructive) { confirmDelete = true }
+                        .disabled(view.runner.running)   // stop it first: nothing runs on unseen
                         .foregroundStyle(Palette.warn)
                     Spacer()
                     Button("Save") { saveName(); close() }.buttonStyle(PrimaryButton()).keyboardShortcut(.defaultAction)
@@ -1309,61 +1320,80 @@ extension Notification.Name {
 
 /// A small ⓘ beside a status: what was left out, in plain words, and the files on request.
 struct InfoDot: View {
-    let live: Int
+    let live: [String]
     let unreadable: [String]
     @State private var open = false
 
     var body: some View {
+        let groups = InfoCard.groups(live: live, unreadable: unreadable)
         Button { open.toggle() } label: { Image(systemName: "info.circle").font(.system(size: 12)) }
             .buttonStyle(.plain).foregroundStyle(Palette.soft)
-            .help(InfoCard.lines(live: live, unreadable: unreadable).joined(separator: " "))
+            .help(groups.map(\.sentence).joined(separator: " "))
             // A sheet, not a popover: a popover hung below the row and the open file list ran out of the window.
-            .sheet(isPresented: $open) { InfoCard(live: live, unreadable: unreadable, onDone: { open = false }) }
+            .sheet(isPresented: $open) { InfoCard(title: "Everything else is backed up.", groups: groups, onDone: { open = false }) }
     }
 }
 
+/// One kind of file left out: a plain sentence, and its files on request.
+struct FileGroup: Identifiable {
+    var id: String { sentence }
+    let sentence: String
+    let paths: [String]
+}
+
+/// The one card for "these files were left out", for the ⓘ and for "Not copied" alike: a
+/// sentence per kind, then the files in a short scrolling list, name in bold, folder under it.
 struct InfoCard: View {
-    let live: Int
-    let unreadable: [String]
+    let title: String
+    let groups: [FileGroup]
+    var note: String? = nil
     var onDone: (() -> Void)? = nil
     @State var showFiles = false
 
-    static func lines(live: Int, unreadable: [String]) -> [String] {
-        var l: [String] = []
-        if live > 0 {
-            l.append(live == 1 ? "1 file was in use and changed during the backup. It will be copied next time."
-                               : "\(live) files were in use and changed during the backup. They will be copied next time.")
+    static func groups(live: [String], unreadable: [String]) -> [FileGroup] {
+        var g: [FileGroup] = []
+        if !live.isEmpty {
+            g.append(FileGroup(sentence: live.count == 1 ? "1 file was in use and changed during the backup. It will be copied next time."
+                                                         : "\(live.count) files were in use and changed during the backup. They will be copied next time.",
+                               paths: live))
         }
         if !unreadable.isEmpty {
-            l.append((unreadable.count == 1 ? "1 file couldn't be read, so it was skipped." : "\(unreadable.count) files couldn't be read, so they were skipped.")
-                     + " Usually a file another app keeps locked, or a shortcut that points nowhere.")
+            g.append(FileGroup(sentence: (unreadable.count == 1 ? "1 file couldn't be read, so it was skipped." : "\(unreadable.count) files couldn't be read, so they were skipped.")
+                               + " Usually a file another app keeps locked, or a shortcut that points nowhere.", paths: unreadable))
         }
-        return l
+        return g
     }
 
     var body: some View {
+        let all = groups.flatMap(\.paths)
         VStack(alignment: .leading, spacing: 10) {
-            Text("Everything else is backed up.").font(Typeface.text(13.5, .semibold))
-            ForEach(InfoCard.lines(live: live, unreadable: unreadable), id: \.self) { Text($0) }
-            if !unreadable.isEmpty {
+            Text(title).font(Typeface.text(13.5, .semibold))
+            ForEach(groups) { Text($0.sentence) }
+            if let note { Text(note).foregroundStyle(Palette.soft) }
+            if !all.isEmpty {
                 Button(showFiles ? "Hide files" : "Show files") { withAnimation(.easeInOut(duration: 0.2)) { showFiles.toggle() } }
                     .buttonStyle(.plain).foregroundStyle(Palette.accent).font(Typeface.text(12.5, .semibold))
                 if showFiles {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(unreadable, id: \.self) { path in
-                                let folder = (path as NSString).deletingLastPathComponent
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text((path as NSString).lastPathComponent).font(Typeface.text(12.5, .semibold))
-                                    Text(folder.isEmpty ? "in the top folder" : "in " + folder)
-                                        .font(Typeface.text(11)).foregroundStyle(Palette.soft)
-                                        .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(groups.filter { !$0.paths.isEmpty }) { group in
+                                if groups.filter({ !$0.paths.isEmpty }).count > 1 {
+                                    Text(group.sentence.components(separatedBy: ". ").first ?? "").font(Typeface.text(11, .semibold)).foregroundStyle(Palette.soft)
+                                }
+                                ForEach(group.paths.sorted(), id: \.self) { path in
+                                    let folder = (path as NSString).deletingLastPathComponent
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text((path as NSString).lastPathComponent.replacingOccurrences(of: "\r", with: "")).font(Typeface.text(12.5, .semibold))
+                                        Text(folder.isEmpty ? "in the top folder" : "in " + folder)
+                                            .font(Typeface.text(11)).foregroundStyle(Palette.soft)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                 }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxHeight: 140)
+                    .frame(maxHeight: 160)
                 }
             }
             if let onDone {
@@ -1372,8 +1402,39 @@ struct InfoCard: View {
         }
         .font(Typeface.text(12.5)).foregroundStyle(Palette.ink)
         .fixedSize(horizontal: false, vertical: true)
-        .frame(width: 320, alignment: .leading).padding(16)
+        .frame(width: 340, alignment: .leading).padding(16)
         .background(Palette.raised)
+    }
+}
+
+/// The run's problems in plain words: each engine message sorted into a kind, its file pulled
+/// out, so the "Not copied" card reads like the ⓘ card instead of error text.
+enum ProblemWords {
+    static func groups(_ problems: [String]) -> (groups: [FileGroup], other: [String]) {
+        var icons: [String] = [], details: [String] = [], gone: [String] = [], refused: [String] = [], clash: [String] = [], other: [String] = []
+        for p in problems {
+            if let r = p.range(of: ": its com.apple.ResourceFork") { icons.append(String(p[..<r.lowerBound])) }
+            else if let r = p.range(of: ": its ") , p.contains("attribute could not be copied") { details.append(String(p[..<r.lowerBound])) }
+            else if p.hasPrefix("copy "), let r = p.range(of: ": ", options: .backwards) {
+                let path = String(p[p.index(p.startIndex, offsetBy: 5)..<r.lowerBound]), why = p[r.upperBound...]
+                if why.contains("No such file") { gone.append(path) } else { refused.append(path) }
+            }
+            else if let r = p.range(of: ": the destination can't tell it from") { clash.append(String(p[..<r.lowerBound])) }
+            else { other.append(p) }
+        }
+        var g: [FileGroup] = []
+        func add(_ paths: [String], _ one: String, _ many: String) {
+            guard !paths.isEmpty else { return }
+            g.append(FileGroup(sentence: paths.count == 1 ? one : many.replacingOccurrences(of: "N", with: "\(paths.count)"), paths: paths))
+        }
+        add(icons, "1 file's custom icon or Finder data couldn't be copied; the file itself is backed up.",
+                   "N files' custom icons or Finder data couldn't be copied; the files themselves are backed up.")
+        add(details, "1 file is backed up without some of its hidden details.", "N files are backed up without some of their hidden details.")
+        add(gone, "1 file was deleted by another app while the backup ran.", "N files were deleted by other apps while the backup ran.")
+        add(refused, "1 file couldn't be copied.", "N files couldn't be copied.")
+        add(clash, "1 file has the same name as another but for capital letters, which the destination can't tell apart; it was left out.",
+                   "N files have the same name as others but for capital letters, which the destination can't tell apart; they were left out.")
+        return (g, other)
     }
 }
 

@@ -21,7 +21,7 @@ enum Scheduler {
     @MainActor static func runDueInApp(_ store: JobStore) {
         let now = Date()
         for job in store.jobs {
-            let present = job.destination.map { FileManager.default.fileExists(atPath: $0) } ?? false
+            let present = job.destination.flatMap { store.present[$0] } ?? false   // from the minute's look, off the main thread
             let since = present ? (job.destinationSince ?? now) : nil
             if since != job.destinationSince, let i = store.jobs.firstIndex(where: { $0.id == job.id }) { store.jobs[i].destinationSince = since }
             guard job.ready, !store.runner(for: job.id).running,

@@ -58,13 +58,6 @@ struct RootView: View {
         }
         .ignoresSafeArea(.container, edges: .top)   // the strip makes room for the traffic lights itself; a changing inset jumped the layout
         .tint(Palette.accent)
-        .task {   // scheduled backups, while Archivist is open
-            while !Task.isCancelled {
-                Scheduler.runDueInApp(store)
-                store.lookUpDestinations()   // at launch, then every minute: every tab's destination is ready
-                try? await Task.sleep(nanoseconds: 60_000_000_000)
-            }
-        }
         .onAppear {
             if store.jobs.isEmpty { store.add() }
             selection = selection ?? store.jobs.first { $0.id.uuidString == lastTab }?.id ?? store.jobs.first?.id
@@ -74,6 +67,7 @@ struct RootView: View {
                 w.setFrameAutosaveName("Archivist main window")   // the height someone drags to is kept across launches
             }
             Scheduler.sync(store.jobs)   // removes the retired background helper if an older build left one
+            store.startClock()           // schedules and destinations, every minute, window open or not
             #if DEBUG
             DevControl.start(store) { selection = $0 }
             #endif
@@ -157,7 +151,7 @@ struct TitleStrip: View {
         .help(compact ? job.title : "")
         .contextMenu {
             Button("Remove backup", role: .destructive) {
-                store.remove(job.id)
+                store.remove(job.id)   // stops it first if it is running
                 if selection == job.id { selection = store.jobs.first?.id }
             }
         }

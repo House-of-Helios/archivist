@@ -82,7 +82,7 @@ final class Updater {
             try? await Task.sleep(nanoseconds: 350_000_000)
             if let why = AppInstaller.finish() {
                 installing = nil
-                ready = nil
+                if why != AppInstaller.busy { ready = nil }   // a backup running: the staged copy is still good
                 problem = why
                 DevLog.write("update: \(why)")
             }

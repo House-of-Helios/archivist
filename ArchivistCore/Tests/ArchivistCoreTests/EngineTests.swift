@@ -907,4 +907,26 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(Engine.moveExclusive(src + "/a", src + "/c"), 0)
         XCTAssertEqual(try String(contentsOfFile: src + "/b", encoding: .utf8), "b")
     }
+
+    /// A dead run's files stay suspect until a run finishes cleanly: a run that is itself
+    /// stopped must not let the next one trust them.
+    func testADeadRunsMarkOutlivesAStoppedRun() throws {
+        for i in 0..<40 { write("f\(i).txt", "data \(i)") }
+        _ = try backup()
+        // A run that died: its lock is left, naming a pid that is gone.
+        let state = dst + "/" + Names.state
+        try FileManager.default.createDirectory(atPath: state, withIntermediateDirectories: true)
+        try "99999\n\(ProcessInfo.processInfo.hostName)\n".write(toFile: state + "/run.lock", atomically: true, encoding: .utf8)
+        // The next run is stopped as soon as copying begins.
+        var o = Options(); o.lanes = Lanes(small: 1, big: 1, together: false, diskOrder: false); o.allowClone = false
+        let stopped = Engine(source: src, destination: dst, options: o)
+        stopped.onProgress = { p in if p.stage == .copying { stopped.stop() } }
+        let r1 = try stopped.run()
+        XCTAssertTrue(r1.stopped)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: state + "/dirty-since"), "the mark is kept")
+        // The run after recopies what the dead run may have written, then clears the mark.
+        let r2 = try backup()
+        XCTAssertGreaterThan(r2.copied, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: state + "/dirty-since"))
+    }
 }

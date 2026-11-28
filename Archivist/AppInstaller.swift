@@ -44,10 +44,11 @@ enum AppInstaller {
     /// Swaps the staged build in and restarts into it. Returns why it stopped; on success
     /// it doesn't return, since this app quits.
     @MainActor
+    static let busy = "A backup is running — install the update when it's done."
     static func finish() -> String? {
         let installed = installed
         let staged = AppSwap.stagedURL(for: installed)
-        guard !AppDelegate.store.anyRunning else { return "A backup is running — install the update when it's done." }
+        guard !AppDelegate.store.anyRunning else { return busy }
         guard FileManager.default.fileExists(atPath: staged.path) else { return "The update isn't ready yet." }
         // The staged copy may have sat beside the app for an hour: check it again now, and
         // that it is newer than this build.
@@ -61,6 +62,7 @@ enum AppInstaller {
             try? FileManager.default.removeItem(at: staged)
             return "The update didn't check out, so it wasn't installed."
         }
+        guard !AppDelegate.store.anyRunning else { return busy }   // one may have started during the check
         do { try AppSwap.swap(installed: installed, staged: staged) } catch {
             return "Couldn't swap in the update — Archivist is unchanged."
         }

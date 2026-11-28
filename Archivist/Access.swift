@@ -32,11 +32,11 @@ final class Access {
             pending.insert(p)
             let started = Date()
             Thread.detachNewThread {
-                Access.firstEntry(p)
+                let answered = Access.firstEntry(p)
                 let took = Date().timeIntervalSince(started)
                 DispatchQueue.main.async {
                     Access.shared.pending.remove(p)
-                    Access.shared.answered.insert(Access.place(p))
+                    if answered { Access.shared.answered.insert(Access.place(p)) }
                     if Access.shared.waiting.remove(p) != nil {
                         DevLog.write(String(format: "access: %@ answered after %.0f s", p, took))
                     }
@@ -57,13 +57,17 @@ final class Access {
     }
 
     func isWaiting(_ path: String) -> Bool { waiting.contains(path) }
-    var anyWaiting: Bool { !waiting.isEmpty }
+    /// Whether one of these paths (a backup's own) is waiting: each tab speaks only for itself.
+    func anyWaiting(_ paths: [String]) -> Bool { paths.contains { waiting.contains($0) } }
 
     /// The read that makes macOS ask: open the folder and read one name.
-    nonisolated static func firstEntry(_ path: String) {
-        guard let d = opendir(path) else { return }
+    /// True when the place answered: it read, or it refused (a refusal is an answer too). A path
+    /// not there (a share not mounted yet) has not answered: it is asked again when it is.
+    nonisolated static func firstEntry(_ path: String) -> Bool {
+        guard let d = opendir(path) else { return errno == EACCES || errno == EPERM }
         _ = readdir(d)
         closedir(d)
+        return true
     }
 
     /// What the window says while macOS waits for an answer.

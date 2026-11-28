@@ -118,14 +118,6 @@ struct Job: Codable, Identifiable, Hashable {
         return added
     }
 
-    /// Results written elsewhere (the helper) win when they're newer.
-    mutating func takeResults(from other: Job) {
-        if (other.lastRun ?? .distantPast) > (lastRun ?? .distantPast) {
-            lastRun = other.lastRun; lastResult = other.lastResult; lastState = other.lastState; lastPast = other.lastPast
-            lastBytes = other.lastBytes; lastStart = other.lastStart; lastSkipped = other.lastSkipped; lastGood = other.lastGood
-        }
-        destinationSince = other.destinationSince
-    }
 
     var ready: Bool { sources.contains { !$0.skip } && destination != nil }
 
@@ -214,8 +206,11 @@ final class JobStore {
     /// Every backup's destination drive and room, looked up at launch and once a minute, for
     /// every tab at once: a tab never waits for its own first look (Helios, 2026-11-28, twice).
     @MainActor func lookUpDestinations() {
-        for d in Set(jobs.compactMap(\.destination)) {
+        for d in Set(jobs.compactMap(\.destination)) where !lookingUp.contains(d) {
+            lookingUp.insert(d)   // one look per destination at a time: a hung share must not pile them up
             Task { @MainActor in
+                defer { self.lookingUp.remove(d) }
+                self.present[d] = await Task.detached(operation: { Darwin.access(d, F_OK) == 0 }).value
                 if self.drives[d] == nil, let dr = await Task.detached(operation: { try? Drive.of(path: d) }).value { self.drives[d] = dr }
                 if let room = await Task.detached(operation: { () -> (Int64, Int64)? in
                     let v = try? URL(fileURLWithPath: d).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
@@ -225,6 +220,30 @@ final class JobStore {
             }
         }
     }
+    @ObservationIgnored private var lookingUp: Set<String> = []
+    /// Whether each destination path is there, from the minute's look off the main thread (the
+    /// scheduler asked the file system on the main thread, and a dead share froze the window).
+    var present: [String: Bool] = [:]
+    /// Each destination's state and each backup's "cut off" mark, kept across tab switches.
+    var destinationStates: [String: JobView.DestinationState] = [:]
+    var interrupted: [Job.ID: Bool] = [:]
+    /// Backups waiting for another backup to the same drive to finish (one run per drive at a time).
+    var queued: [Job.ID] = []
+
+    /// The minute clock: scheduled backups and the destinations' look. Owned here, not by the
+    /// window, so closing the window (Archivist keeps running for its schedules) does not stop it.
+    @ObservationIgnored private var clock: Task<Void, Never>?
+    @MainActor func startClock() {
+        guard clock == nil else { return }
+        clock = Task { @MainActor in
+            while !Task.isCancelled {
+                self.lookUpDestinations()
+                Scheduler.runDueInApp(self)
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+            }
+        }
+    }
+
     var walkedKey: [Job.ID: String] = [:]
     /// One walk at a time across backups: the tab in front first, then the waiting ones oldest
     /// first. The others pause between folders and keep their count (Helios, 2026-11-28).
@@ -233,15 +252,28 @@ final class JobStore {
     let walkTurn = OSAllocatedUnfairLock<Job.ID?>(initialState: nil)   // read by scan threads
     func scheduleWalks() {
         walkOrder.removeAll { walks[$0] == nil }
-        let turn = selectedJob.flatMap { walks[$0] != nil ? $0 : nil } ?? walkOrder.first
+        // No counting while a backup runs: it shared the network with the copy (the Mini's run
+        // counted three other folders, 219,010 files of them, through its HouseOfHelios copy).
+        let turn = anyRunning ? nil : selectedJob.flatMap { walks[$0] != nil ? $0 : nil } ?? walkOrder.first
         walkTurn.withLock { $0 = turn }
     }
     var measuringJobs: Set<Job.ID> = []
     var counted: [Source.ID: Int] = [:]
 
     /// Starts a backup: the button and the dev remote both come here.
-    func start(_ id: Job.ID, planned: (files: Int, bytes: Int64) = (0, 0)) {
-        guard let job = jobs.first(where: { $0.id == id }) else { return }
+    @MainActor func start(_ id: Job.ID, planned: (files: Int, bytes: Int64) = (0, 0)) {
+        guard let job = jobs.first(where: { $0.id == id }), !runner(for: id).running else { return }
+        // One backup per destination drive at a time: two at once split the drive, mixed their
+        // drive memory and shared one archive folder. The second waits its turn.
+        let key = job.destination.map(Access.place)
+        if let key, jobs.contains(where: { $0.id != id && runners[$0.id]?.running == true && $0.destination.map(Access.place) == key }) {
+            if !queued.contains(id) { queued.append(id); DevLog.write("queued: \(job.title) waits for another backup to the same drive") }
+            return
+        }
+        queued.removeAll { $0 == id }
+        defer { scheduleWalks() }   // counting pauses while this runs
+        // Any permission popup shows now, scheduled or not (an unattended run once waited 9 hours).
+        Access.shared.touch(job.sources.filter { !$0.skip }.map(\.readPath) + [job.destination].compactMap { $0 })
         var planned = planned
         if planned.files == 0 {   // started from outside the window: take the shared counts
             let live = job.sources.filter { !$0.skip }.compactMap { surveys[$0.id] }.filter(\.compared)
@@ -261,9 +293,27 @@ final class JobStore {
         runner(for: id).plan = Dictionary(uniqueKeysWithValues: job.sources.filter { !$0.skip }.compactMap { s in
             surveys[s.id].flatMap { $0.compared ? (s.id, (files: $0.toCopy, bytes: $0.bytesToCopy)) : nil } })
         runner(for: id).start(ordered, planned: planned) { [weak self] summary, state, past, total in
-            guard let self, let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
+            guard let self else { return }
+            defer {   // the next backup waiting for this drive; counting resumes when none runs
+                self.scheduleWalks()
+                if let next = self.queued.first(where: { q in !self.jobs.contains { $0.id != q && self.runners[$0.id]?.running == true && $0.destination.map(Access.place) == self.jobs.first(where: { $0.id == q })?.destination.map(Access.place) } }) {
+                    self.start(next)
+                }
+            }
+            guard let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
             var j = self.jobs[i]
-            j.lastResult = summary; j.lastState = state; j.lastPast = past ?? j.lastPast; j.lastRun = Date()
+            j.lastResult = summary; j.lastState = state; j.lastPast = past ?? j.lastPast
+            // A disconnected drive or a run with nothing copied because every source failed is not a
+            // backup done: its schedule tries again. A Stop is a choice, and counts.
+            if !(state.hasSuffix("disconnected") || self.runner(for: id).allFailed) { j.lastRun = Date() }
+            // Tidying earlier versions with the settings as they are now (they may have changed mid-run).
+            if let p = self.runner(for: id).prune {
+                let keepDays = j.keepDays, makeRoom = j.makeRoom
+                Task.detached {
+                    let removed = Past.prune(p.root, keepDays: keepDays, minFree: makeRoom ? Past.guardSpace(p.root) : 0, protect: [p.stamp])
+                    if !removed.isEmpty { DevLog.write("earlier versions removed: \(removed.joined(separator: ", "))") }
+                }
+            }
             // Only a backup that ran to its end: a stopped one counted only the sources it finished
             // ("Last backup: …, Zero KB" after a Stop).
             if let done = self.runner(for: id).finished { j.lastStart = done.start; j.lastSkipped = done.skipped; j.lastBytes = total; j.lastGood = j.lastRun }
@@ -327,25 +377,31 @@ final class JobStore {
         if fixed { save() }
     }
 
-    /// The background helper writes results into the same file: take its newer ones, keep ours.
-    func reload() {
-        guard file.path != "/dev/null", let disk = Self.read(file) else { return }
-        for d in disk { if let i = jobs.firstIndex(where: { $0.id == d.id }) { jobs[i].takeResults(from: d) } }
-    }
-
+    /// Every backup the file holds, one by one: a backup that no longer reads (written by a newer
+    /// version, say) is skipped, never the reason to lose the others. A file that does not read at
+    /// all is kept aside as jobs.json.bad before anything is written over it.
     static func read(_ file: URL) -> [Job]? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        return (try? Data(contentsOf: file)).flatMap { try? dec.decode([Job].self, from: $0) }
+        struct Lenient: Decodable { let job: Job?; init(from d: Decoder) throws { job = try? Job(from: d) } }
+        guard let all = try? dec.decode([Lenient].self, from: data) else {
+            try? FileManager.default.removeItem(at: file.appendingPathExtension("bad"))
+            try? FileManager.default.copyItem(at: file, to: file.appendingPathExtension("bad"))
+            return nil
+        }
+        let jobs = all.compactMap(\.job)
+        if jobs.count < all.count { try? data.write(to: file.appendingPathExtension("bad"), options: .atomic) }
+        return jobs
     }
 
+    /// The window is the only writer now (the background helper is retired), so nothing is read
+    /// back first: a read-back once overwrote what this run had just set (destinationSince).
     func save() {
         guard file.path != "/dev/null" else { return }
-        reload()
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         enc.dateEncodingStrategy = .iso8601
         if let data = try? enc.encode(jobs) { try? data.write(to: file, options: .atomic) }
-        Scheduler.sync(jobs)
     }
 
     @discardableResult
@@ -361,8 +417,14 @@ final class JobStore {
         if let i = jobs.firstIndex(where: { $0.id == job.id }) { jobs[i] = job; save() }
     }
 
+    /// A backup removed while it runs or walks is stopped first: nothing keeps going unseen.
     func remove(_ id: Job.ID) {
+        runners[id]?.stop()
+        walks[id]?.task.cancel()
+        walks[id] = nil; walkedKey[id] = nil; measuringJobs.remove(id); queued.removeAll { $0 == id }
+        for s in jobs.first(where: { $0.id == id })?.sources ?? [] { surveys[s.id] = nil; counted[s.id] = nil }
         jobs.removeAll { $0.id == id }
+        scheduleWalks()
         save()
     }
 }
@@ -402,6 +464,8 @@ final class Runner {
     /// Which source is copying and which are done, for the bar: each source's chunk fills with
     /// its own progress, not with the time estimate (Helios, 2026-11-28).
     var currentSourceID: Source.ID?
+    @ObservationIgnored var prune: (root: String, stamp: String)?   // the store tidies earlier versions after the run
+    @ObservationIgnored var allFailed = false
     var doneSources: Set<Source.ID> = []
     var plannedFiles = 0
     var plannedSmall = 0
@@ -475,12 +539,6 @@ final class Runner {
         seedSpeed = plannedWork > 0 && pastSeconds > 0 ? plannedWork / pastSeconds : nil
         let runs = job.sources.filter { !$0.skip }.compactMap { s in job.target(for: s).map { (s, $0) } }
         order = runs.map(\.0.id)
-        if let d = job.destination, let root = job.pastRoot {   // earlier names (_Past, _Archive) -> _📚archive, once
-            for old in Names.legacyPasts where !FileManager.default.fileExists(atPath: root) && !job.sources.contains(where: { job.folderName(for: $0) == old }) {
-                let legacy = d + "/" + old
-                if FileManager.default.fileExists(atPath: legacy) { try? FileManager.default.moveItem(atPath: legacy, toPath: root) }
-            }
-        }
         DevLog.write("backup start: \(job.title) -> \(job.destination ?? "?"), \(runs.count) sources, planned \(planned.files) files \(DevLog.mb(planned.bytes))")
         let backupStart = Date()
         let stamp: String = { let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HHmmss"; return f.string(from: Date()) }()
@@ -495,6 +553,12 @@ final class Runner {
         doneSmall = 0
         doneBig = 0
         Thread.detachNewThread { [self] in
+            if let d = job.destination, let root = job.pastRoot {   // earlier names (_Past, _Archive) -> _📚archive, once
+                for old in Names.legacyPasts where !FileManager.default.fileExists(atPath: root) && !job.sources.contains(where: { job.folderName(for: $0) == old }) {
+                    let legacy = d + "/" + old
+                    if FileManager.default.fileExists(atPath: legacy) { try? FileManager.default.moveItem(atPath: legacy, toPath: root) }
+                }
+            }
             var copied = 0, unchanged = 0, retired = 0
             var bytes: Int64 = 0, total: Int64 = 0
             var past: String?
@@ -519,10 +583,14 @@ final class Runner {
                 opts.stamp = stamp
                 DispatchQueue.main.async { self.currentSource = source.name; self.currentSourceID = source.id }
                 let engine = Engine(source: src, destination: dst, options: opts)
+                // Looked up here, off the main thread (diskutil for a local drive froze the window).
+                let srcDrive = try? Drive.of(path: src)
+                let dstDrive = try? Drive.of(path: FileManager.default.fileExists(atPath: dst) ? dst : (dst as NSString).deletingLastPathComponent)
                 DispatchQueue.main.async {
                     self.engine = engine
-                    self.source = try? Drive.of(path: src)
-                    self.destination = try? Drive.of(path: FileManager.default.fileExists(atPath: dst) ? dst : (dst as NSString).deletingLastPathComponent)
+                    if self.stopRequested { engine.stop() }   // Stop pressed between two sources
+                    self.source = srcDrive
+                    self.destination = dstDrive
                     if let s = self.source, let d = self.destination { self.lanes = Lanes.choose(source: s.kind, destination: d.kind) }
                     self.lastSample = (Date(), self.overall.bytes, self.overall.files)
                     // A new source starts with a look at both trees: no copying to measure yet.
@@ -580,10 +648,8 @@ final class Runner {
             if inUse > 0 && !gone && !sourceGone { parts.append("\(inUse) in use, copied next time") }
             let summary = parts.joined(separator: ", ")
             DevLog.write(String(format: "backup end: %@ — %@ in %.1f s", job.title, summary, Date().timeIntervalSince(backupStart)))
-            if let root = job.pastRoot, !stopped, !self.stopRequested, !gone {
-                let removed = Past.prune(root, keepDays: job.keepDays, minFree: job.makeRoom ? Past.guardSpace(root) : 0, protect: [stamp])
-                if !removed.isEmpty { DevLog.write("earlier versions removed: \(removed.joined(separator: ", "))") }
-            }
+            let pruneNow = job.pastRoot.flatMap { root in !stopped && !self.stopRequested && !gone ? (root: root, stamp: stamp) : nil }
+            let everyFailed = failed && copied == 0 && unchanged == 0
             DispatchQueue.main.async {
                 // What this drive did, for the next estimate: only a backup that ran to its end.
                 if !(stopped || self.stopRequested || gone || failed), !self.driveKey.isEmpty {
@@ -595,6 +661,8 @@ final class Runner {
                                         Double(self.doneBig) / 1e6, self.phase.finishing))
                 }
                 ProcessInfo.processInfo.endActivity(awake)
+                self.prune = pruneNow
+                self.allFailed = everyFailed
                 self.problems = problems
                 self.finished = stopped || self.stopRequested || gone || failed ? nil : (self.started, skipped)
                 self.running = false
@@ -756,12 +824,13 @@ enum DriveMemories {
     /// Forget a drive's past runs and its best pace: estimates start fresh from the next run
     /// (runs timed by a slower Archivist kept pricing a faster one at the old speed).
     static func forget(_ path: String) {
+        // A destination not there now would resolve to the Mac's own drive: forget nothing.
+        guard FileManager.default.fileExists(atPath: path) else { return }
         var all = load()
         all[key(for: path)] = nil
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let d = try? enc.encode(all) { try? d.write(to: file, options: .atomic) }
-        let c = (path as NSString).pathComponents
-        let pace = "pace:" + (c.count > 2 && c[1] == "Volumes" ? c[2] : "/")
+        let pace = "pace:" + key(for: path)   // the meter's key (volume UUID)
         UserDefaults.standard.removeObject(forKey: pace + ".f"); UserDefaults.standard.removeObject(forKey: pace + ".b")
     }
 
