@@ -245,7 +245,6 @@ final class JobStore {
         }.map { $0.element }
         let live = job.sources.filter { !$0.skip }.compactMap { surveys[$0.id] }.filter(\.compared)
         runner(for: id).plannedSmall = live.reduce(0) { $0 + $1.smallToCopy }
-        runner(for: id).allSized = job.sources.filter { !$0.skip }.allSatisfy { surveys[$0.id]?.compared == true }
         runner(for: id).plannedBig = live.reduce(0) { $0 + $1.bigBytesToCopy }
         runner(for: id).start(ordered, planned: planned) { [weak self] summary, state, past, total in
             guard let self, let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
@@ -392,7 +391,6 @@ final class Runner {
     var doneSources: Set<Source.ID> = []
     var plannedFiles = 0
     var plannedSmall = 0
-    var allSized = false                 // every source's work known at Start: the % can count work done
     var doneSmall = 0
     var plannedBig: Int64 = 0
     var doneBig: Int64 = 0
@@ -432,7 +430,6 @@ final class Runner {
         stopping = false
         stopRequested = false
         progress = .init()
-        lastStep = nil
         eta = nil
         etaAnchor = nil
         started = Date()
@@ -446,9 +443,7 @@ final class Runner {
         // This drive's past runs (by its volume UUID), or a tired spinning disk's speeds until it has some.
         driveKey = job.destination.map { DriveMemories.key(for: $0) } ?? ""
         memory = DriveMemories.load()[driveKey] ?? DriveMemory(name: job.destination.map { DriveMemories.name(for: $0) } ?? "")
-        secPerSmall = memory.secondsPerSmallFile ?? 1.0 / 40
-        secPerMB = memory.secondsPerMB ?? 1.0 / 20   // 20 MB/s: a tired spinning disk, not a fresh one
-        measuredSmall = false; measuredBig = false; smallSeconds = 0; bigSeconds = 0
+        perFile = memory.secondsPerSmallFile.flatMap { f in memory.secondsPerMB.map { min(max(f / $0 * 1e6, 4_000), 1_000_000) } } ?? 64_000
         phase = (0, 0, 0, 0); phaseTick = nil
         // A drive with a past gives a time at once: no "Calculating" wait.
         if !memory.runs.isEmpty && (plannedSmall > 0 || plannedBig > 0) {
@@ -599,20 +594,11 @@ final class Runner {
     // only nudges the estimate. The old "last 30 s, slower rate wins" read 10 GB of mostly tiny
     // files on a spinning disk as 40 hours.
     var eta: TimeInterval?
-    /// Seconds per small file and per big megabyte on this drive: learned in the run, remembered
-    /// per drive across runs, and a careful default for the drive's kind before either.
-    @ObservationIgnored private var secPerSmall = 0.03
-    @ObservationIgnored private var secPerMB = 0.03
-    @ObservationIgnored private var measuredSmall = false
     @ObservationIgnored private var driveKey = ""
     @ObservationIgnored private var memory = DriveMemory(name: "")
     /// Seconds spent in each stretch of this run, for the drive's memory.
     @ObservationIgnored private var phase = (looking: 0.0, small: 0.0, big: 0.0, finishing: 0.0)
     @ObservationIgnored private var phaseTick: (date: Date, small: Int, big: Int64)?
-    @ObservationIgnored private var measuredBig = false
-    @ObservationIgnored private var smallSeconds = 0.0   // how long each rate has been measured this run
-    @ObservationIgnored private var bigSeconds = 0.0
-    @ObservationIgnored private var lastStep: (date: Date, files: Int, bytes: Int64)?
     @ObservationIgnored private var lastLog = Date.distantPast
 
     /// The clock shown: counts down one second per second from the last estimate; a new
@@ -639,24 +625,8 @@ final class Runner {
     }
 
     func fraction(at now: Date) -> Double {
-        if allSized, let w = workFraction() { return w }
-        let elapsed = now.timeIntervalSince(started)
-        if let left = remaining(at: now), elapsed + left > 0 { return min(1, elapsed / (elapsed + left)) }
-        let o = overall
-        return o.bytesTotal > 0 ? Double(o.bytes) / Double(o.bytesTotal) : 0
-    }
-
-    /// Work done over all the work, small files and big megabytes each priced at this run's
-    /// measured rate: a wrong early time estimate no longer holds the % at 1% after a whole
-    /// folder is done (Helios, 2026-11-28). Only when every source's work was known at Start.
-    func workFraction() -> Double? {
-        let small = Double(doneSmall + progress.smallDone)
-        let bigMB = Double(doneBig + progress.bigBytesDone + progress.inFlight) / 1e6
-        let smallTotal = Double(max(plannedSmall, doneSmall + progress.smallTotal))
-        let bigTotal = Double(max(plannedBig, doneBig + progress.bigBytesTotal)) / 1e6
-        let total = smallTotal * secPerSmall + bigTotal * secPerMB
-        guard total > 0 else { return nil }
-        return min(1, (small * secPerSmall + bigMB * secPerMB) / total)
+        let w = workDoneAndTotal
+        return w.total > 0 ? min(1, w.done / w.total) : 0
     }
 
     /// "6:15", "1 h 05 min", "40 s".
@@ -677,33 +647,38 @@ final class Runner {
         return String(format: "%d h %02d min left", s / 3600, (s % 3600) / 60)
     }
 
+    /// One measure of work everywhere (Helios, 2026-11-28: the bar, the % and the time left
+    /// must mean the same thing): bytes, plus `perFile` bytes for each file, the cost a file
+    /// carries beyond its bytes (100,000 tiny files take longer than their bytes say).
+    /// Speed = work done ÷ time spent copying; time left = work left ÷ speed; % = work done ÷
+    /// all work, which is elapsed ÷ (elapsed + left) at that speed; each bar chunk = its folder's
+    /// work done. perFile comes from this run once it has timed both kinds, else the drive's
+    /// past, else 64 KB (measured over SMB on WiFi: 115 small files/s against 8 MB/s).
+    @ObservationIgnored private var perFile: Double = 64_000
+    private func work(files: Int, bytes: Int64) -> Double { Double(bytes) + Double(files) * perFile }
+    var workDoneAndTotal: (done: Double, total: Double) {
+        let o = overall
+        return (work(files: o.files, bytes: o.bytes), work(files: o.filesTotal, bytes: o.bytesTotal))
+    }
+    /// The folder copying now: its share done, by the same measure.
+    var sourceFraction: Double {
+        let p = progress
+        let total = work(files: p.filesTotal, bytes: p.bytesTotal)
+        return total > 0 ? min(1, work(files: p.filesDone, bytes: p.bytesDone + p.inFlight) / total) : 0
+    }
+
     private func updateETA(_ p0: ArchivistCore.Progress) {
-        // Two kinds of work, priced apart: seconds per small file and seconds per big megabyte, each
-        // measured only while that kind is moving (a small-file stretch said nothing about big files
-        // and priced 4 GB of them as nearly free). Until measured, the drive's own past speeds.
         let now = Date()
+        // This run's own price of a file, once it has timed enough of both kinds.
         let small = doneSmall + progress.smallDone
-        let big = Double(doneBig + progress.bigBytesDone + progress.inFlight) / 1e6
-        guard let last = lastStep else { lastStep = (now, small, Int64(big * 1e6)); return }
-        let dt = now.timeIntervalSince(last.date)
-        guard dt >= 2 else { return }
-        let dSmall = Double(small - last.files), dBig = big - Double(last.bytes) / 1e6
-        // The last five minutes count most. Early on, what this run measured outweighs the guess it
-        // started from (the drive's past, or a tired disk's default counts as 30 s of measuring):
-        // a fast NVMe once showed 27 minutes left for a 23-second copy.
-        func weight(_ measured: Double) -> Double { max(1 - pow(0.5, dt / 300), dt / (measured + dt + (memory.runs.isEmpty ? 0 : 30))) }
-        let both = lanes?.together ?? false
-        if dSmall > 0 && (both || dBig < 1) { let w = weight(smallSeconds); secPerSmall = secPerSmall * (1 - w) + (dt / dSmall) * w; smallSeconds += dt; measuredSmall = true }
-        if dBig >= 1 && (both || dSmall < 1) { let w = weight(bigSeconds); secPerMB = secPerMB * (1 - w) + (dt / dBig) * w; bigSeconds += dt; measuredBig = true }
-        lastStep = (now, small, Int64(big * 1e6))
-        guard now.timeIntervalSince(started) >= 8 else { return }
-        let smallLeft = Double(max(0, max(plannedSmall, doneSmall + progress.smallTotal) - small))
-        let bigLeft = max(0, Double(max(plannedBig, doneBig + progress.bigBytesTotal)) / 1e6 - big)
-        let a = smallLeft * secPerSmall, bTime = bigLeft * secPerMB
-        let copyTime = both ? max(a, bTime) : a + bTime   // a spinning disk does one after the other
-        // Folder dates and the final flush, as this drive took them before.
-        let files = Double(max(plannedSmall, doneSmall + progress.smallTotal)) + max(1, Double(max(plannedBig, doneBig + progress.bigBytesTotal)) / 50e6)
-        let raw = copyTime + (finishing ? 0 : files * (memory.finishingPerFile ?? 0))
+        let bigMB = Double(doneBig + progress.bigBytesDone) / 1e6
+        if small >= 200, bigMB >= 100, phase.small >= 20, phase.big >= 20 {
+            perFile = min(max((phase.small / Double(small)) / (phase.big / bigMB) * 1e6, 4_000), 1_000_000)
+        }
+        let copying = phase.small + phase.big
+        let w = workDoneAndTotal
+        guard copying >= 8, w.done > 0 else { return }
+        let raw = max(0, w.total - w.done) / (w.done / copying)
         eta = eta.map { raw < $0 * 0.5 ? raw : $0 * 0.8 + raw * 0.2 } ?? raw     // calm: no jumping minute to minute
         // The shown clock never ticks up: a shorter estimate eases in; a slightly longer one holds
         // the clock still; one over 25% longer jumps once (crawling up second by second felt broken).

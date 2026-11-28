@@ -760,11 +760,8 @@ struct BottomBar: View {
                             // time estimate lives in the words under the bar, not here.
                             HStack(spacing: 3) {
                                 ForEach(chunks, id: \.s.id) { c in
-                                    let p = r.progress
                                     let f: Double = r.doneSources.contains(c.s.id) ? 1
-                                        : r.currentSourceID != c.s.id ? 0
-                                        : p.bytesTotal > 0 ? Double(p.bytesDone) / Double(p.bytesTotal)
-                                        : p.filesTotal > 0 ? Double(p.filesDone) / Double(p.filesTotal) : 0
+                                        : r.currentSourceID != c.s.id ? 0 : r.sourceFraction   // the same measure of work as the %
                                     // Dark: the soft colours of the circles; full strength glared on a dark track.
                                     Rectangle().fill(scheme == .dark ? Nippon.soft(c.s.color, white: 0.3) : Nippon.color(c.s.color))
                                         .frame(width: (widths[c.s.id] ?? 4) * min(max(f, 0), 1))
