@@ -140,9 +140,26 @@ public final class Engine {
 
     public init(source: String, destination: String, options: Options = Options()) {
         // Absolute, always: a relative path has no "/" to stop the overlap walk at.
-        self.source = URL(fileURLWithPath: source).standardizedFileURL.path
-        self.destination = URL(fileURLWithPath: destination).standardizedFileURL.path
+        // Symlinks resolved too, so the overlap check sees a destination that is a link into
+        // the source (or the reverse) for what it is.
+        self.source = Engine.resolved(URL(fileURLWithPath: source).standardizedFileURL.path)
+        self.destination = Engine.resolved(URL(fileURLWithPath: destination).standardizedFileURL.path)
         self.options = options
+    }
+
+    /// The real path, links followed; for a path not there yet, its nearest existing parent's
+    /// real path with the rest added back.
+    static func resolved(_ path: String) -> String {
+        var head = path, tail: [String] = []
+        while head != "/" && !head.isEmpty {
+            if let r = realpath(head, nil) {
+                defer { free(r) }
+                return ([String(cString: r)] + tail.reversed()).joined(separator: "/").replacingOccurrences(of: "//", with: "/")
+            }
+            tail.append((head as NSString).lastPathComponent)
+            head = (head as NSString).deletingLastPathComponent
+        }
+        return path
     }
 
     // MARK: run
@@ -170,6 +187,15 @@ public final class Engine {
         // A dry run reads both sides and writes nothing: no state folder, no lock, no cleanup.
         let lockFD: Int32 = options.dryRun ? -1 : try { try makeDirs(stateDir); return try takeRunLock(stateDir) }()
         defer { if lockFD >= 0 { releaseRunLock(lockFD, stateDir) } }
+        // A dead run's mark outlives the run that found it until one finishes cleanly: a run
+        // that is itself stopped must not let the next one trust the dead run's half files.
+        let dirtyMark = stateDir + "/dirty-since"
+        if !options.dryRun {
+            if let text = try? String(contentsOfFile: dirtyMark, encoding: .utf8), let t = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                deadRunStarted = min(deadRunStarted ?? t, t)
+            }
+            if let t = deadRunStarted { try? "\(t)\n".write(toFile: dirtyMark, atomically: true, encoding: .utf8) }
+        }
 
         // Scans. AppleDouble `._` twins on FAT-family drives belong to macOS, not the person.
         let fat = Engine.fat
@@ -186,10 +212,11 @@ public final class Engine {
         var dstScanner = TreeScanner(skipRootNames: srcScanner.skipRootNames.union([Names.past, Names.state]))
         dstScanner.skipAppleDouble = fat.contains(dst.fileSystem)
         dstScanner.patterns = options.patterns + Options.alwaysLeftOut // left out = not managed: never retired to _Past either
+        dstScanner.excluded = options.excluded   // an Exclude row keeps its old backup as it is, never archived
 
         srcScanner.shouldStop = { [unowned self] in self.isStopped }
         dstScanner.shouldStop = srcScanner.shouldStop
-        let (srcEntries, srcProblems) = try srcScanner.scan(source)
+        var (srcEntries, srcProblems) = try srcScanner.scan(source)
         sourceACLsScanned = srcScanner.askedACL
         // An old archive folder at the destination stays untouched, unless the source has a
         // folder of that name: then it is that folder's copy, and only the dated versions inside
@@ -214,6 +241,12 @@ public final class Engine {
         if srcEntries.isEmpty && !dstEntries.isEmpty {
             throw ArchivistError.refused("The source has no files; the backup was left alone.")
         }
+        // A source under /Volumes that is not a drive of its own (a share or disk not mounted,
+        // its empty mount folder left on the Mac's disk) is not the source the backup was made of.
+        if source.hasPrefix("/Volumes/"), src.mountPoint == "/" || src.mountPoint == "/System/Volumes/Data",
+           !dstEntries.isEmpty {
+            throw ArchivistError.refused("The source's drive is not connected; the backup was left alone.")
+        }
         // Temp files from a run that died are Archivist's own and never complete: remove them.
         func isTemp(_ path: String) -> Bool {
             (path as NSString).lastPathComponent.range(of: "^\\" + Names.tempPrefix + "[0-9A-F]{8}$", options: .regularExpression) != nil
@@ -228,6 +261,18 @@ public final class Engine {
         }
         dstEntries.removeAll { isTemp($0.path) }
 
+        // A destination that folds case (or Unicode form) holds one file where the source has two
+        // ("Report.txt" and "report.txt"): they would overwrite each other every run. The second is
+        // left out and named.
+        if pathconf(FileManager.default.fileExists(atPath: destination) ? destination : (destination as NSString).deletingLastPathComponent, _PC_CASE_SENSITIVE) == 0 {
+            var seen: [String: String] = [:], clash: Set<String> = []
+            for e in srcEntries {
+                let k = e.path.precomposedStringWithCanonicalMapping.lowercased()
+                if let first = seen[k], first != e.path { clash.insert(e.path); problems.append("\(e.path): the destination can't tell it from \(first) (same name but for case); left out") }
+                else { seen[k] = e.path }
+            }
+            if !clash.isEmpty { srcEntries.removeAll { e in clash.contains { e.path == $0 || e.path.hasPrefix($0 + "/") } } }
+        }
         var changes = Compare.changes(source: srcEntries, destination: dstEntries,
                                       mtimeWindow: src.mtimeWindow(with: dst), unreadable: srcScanner.unreadable)
         // A destination folder that could not be read is left alone too: nothing copied into it,
@@ -261,7 +306,13 @@ public final class Engine {
 
         // 1. Retire what is gone or changed kind. 2. Folders. 3. Files. 4. Hard links. 5. Folder dates.
         let inSource = Set(srcEntries.map(\.path))
-        for path in changes.retire { retire(path, gone: !inSource.contains(path)) }
+        // Mirror mode deletes what is gone. Most of a backup gone at once is a source that is
+        // not what it seems (a partial listing, the wrong folder), never a wish: refuse.
+        let goneCount = changes.retire.filter { !inSource.contains($0) }.count
+        if !options.keepDeleted, goneCount > 100, goneCount * 2 > dstEntries.count {
+            throw ArchivistError.refused("More than half the backup would be removed (\(goneCount) items); nothing was changed. Check the source, or keep deleted files in Settings.")
+        }
+        for path in changes.retire where !isStopped { retire(path, gone: !inSource.contains(path)) }
         // Never write through something that is not a real folder (a symlink, a file): a refused
         // folder takes everything under it out of the run.
         // shortcut: paths are still joined as strings, so a symlink swapped in *after* this check could be followed; move to openat/mkdirat/renameat on an O_NOFOLLOW destination fd in stage 2c.
@@ -378,7 +429,9 @@ public final class Engine {
                 }
             }
         }
-        if options.finalFlush { fullSync(lockFD) } else { barrierSync(lockFD) }
+        // The lock goes once this returns: what it guarded must be on the disk. A barrier is enough
+        // on APFS; elsewhere (HFS+, exFAT, many USB bridges) it may do nothing, so a full flush.
+        if options.finalFlush || dst.fileSystem != "apfs" { fullSync(lockFD) } else { barrierSync(lockFD) }
 
         report.copied = copied
         report.bytes = copiedBytes
@@ -388,6 +441,7 @@ public final class Engine {
         report.inUse = inUse
         report.seconds = Date().timeIntervalSince(start)
         report.stopped = isStopped
+        if !isStopped && !sourceGone { unlink(dirtyMark) }   // every suspect file was copied again
         report.pastFolder = retired > 0 ? pastFolder : nil
         return report
     }
@@ -443,6 +497,12 @@ public final class Engine {
     /// for one piece (the caller copies attributes piece by piece then). Special mode bits, lock
     /// flags and ACLs are the caller's, after the rename, as for copyfile.
     static func writeSmall(from s: String, to t: String, exclusive: Bool) -> Int32 {
+        var created = false
+        return writeSmall(from: s, to: t, exclusive: exclusive, created: &created)
+    }
+
+    static func writeSmall(from s: String, to t: String, exclusive: Bool, created: inout Bool) -> Int32 {
+        created = false
         let a = open(s, O_RDONLY | O_NOFOLLOW)
         guard a >= 0 else { return errno }
         defer { close(a) }
@@ -452,6 +512,7 @@ public final class Engine {
         // read-only at once and refuses the writes. The real mode goes on last.
         let b = open(t, O_WRONLY | O_CREAT | O_NOFOLLOW | (exclusive ? O_EXCL : O_TRUNC), (st.st_mode & 0o777) | S_IWUSR)
         guard b >= 0 else { return errno }
+        created = true
         let r = fill(a, b, st)
         // A server may report a failed write only at close (write-behind): then the file is not whole.
         if close(b) != 0 { let e = errno; return r != 0 ? r : e }
@@ -619,17 +680,21 @@ public final class Engine {
             copyfile_state_set(state, UInt32(COPYFILE_STATE_BSIZE), &bsize)
             // Straight to its own name only if nothing is there (EXCL): never over a file that appeared.
             let copyFailed: Bool
+            var created = true   // whether a failed call made the file at `temp` (then it is ours to remove)
             if trimmed && !cloneOK && e.kind == .file && e.size < options.bigFile && !attributesInPieces {
-                let r = Engine.writeSmall(from: s, to: temp, exclusive: direct)
+                let r = Engine.writeSmall(from: s, to: temp, exclusive: direct, created: &created)
                 if r != 0 { errno = r }
                 copyFailed = r != 0
             } else {
                 copyFailed = copyfile(s, temp, state, copyfile_flags_t(flags | (direct ? COPYFILE_EXCL : 0))) != 0
+                if copyFailed { let e0 = errno; created = !Engine.cannotRead(s, kind: e.kind); errno = e0 }   // refused before writing
             }
             if copyFailed {
                 let err = errno
                 if direct && err == EEXIST { direct = false; continue }   // not ours: go the temp → rename way
-                unlink(temp)
+                // A direct write is at the file's own name: remove only what this call made, never
+                // a file already there (a case-insensitive drive's "a.txt" for a new "A.txt").
+                if !direct || created { unlink(temp) }
                 // A server that won't hand over a big attribute in one piece (a folder's custom
                 // icon: a 400 KB resource fork, over SMB from macOS 27): the data alone, then
                 // the attributes piece by piece.
@@ -788,20 +853,36 @@ public final class Engine {
             }
             return true
         }
+        // The destination gone (unplugged): never build the archive's folders on whatever is
+        // left at its path (a mount folder on the Mac's own disk).
+        guard access(destination, F_OK) == 0 else { return false }
         let to = pastFolder + "/" + path
         do { try makeDirs((to as NSString).deletingLastPathComponent) } catch { note(error); return false }
-        // RENAME_EXCL: a same-named file already in this run's folder is never replaced.
-        if renamex_np(from, to, UInt32(RENAME_EXCL)) != 0 {
-            if errno == ENOENT { return true } // already moved with its parent
-            if errno == EEXIST, renamex_np(from, to + "~" + UUID().uuidString.prefix(8), UInt32(RENAME_EXCL)) == 0 {
-                lock.lock(); retired += 1; lock.unlock()
-                return true
+        var r = Engine.moveExclusive(from, to)
+        if r == EPERM {   // locked (uchg) or append-only at the destination: unlock, move, lock again
+            var st = stat()
+            if lstat(from, &st) == 0, st.st_flags != 0, lchflags(from, 0) == 0 {
+                r = Engine.moveExclusive(from, to)
+                lchflags(r == 0 ? to : from, st.st_flags)
             }
-            note(ArchivistError.io("move to \(Names.past)", from, errno))
-            return false
         }
+        if r == EEXIST { r = Engine.moveExclusive(from, to + "~" + UUID().uuidString.prefix(8)) }
+        if r == ENOENT { return true }   // already moved with its parent
+        guard r == 0 else { note(ArchivistError.io("move to \(Names.past)", from, r)); return false }
         lock.lock(); retired += 1; lock.unlock()
         return true
+    }
+
+    /// Rename that never replaces what is at `to`; 0 or an errno. SMB refuses RENAME_EXCL
+    /// (ENOTSUP, measured on a Mac share): there, a look first and a plain rename (the archive
+    /// folder is this run's own, so nothing else writes into it meanwhile).
+    static func moveExclusive(_ from: String, _ to: String) -> Int32 {
+        if renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 { return 0 }
+        let e = errno
+        guard e == ENOTSUP || e == EINVAL else { return e }
+        var st = stat()
+        if lstat(to, &st) == 0 { return EEXIST }
+        return rename(from, to) == 0 ? 0 : errno
     }
 
     /// A folder copied from a read-only source arrives read-only too; the next run must still
@@ -869,10 +950,29 @@ public final class Engine {
     private func takeRunLock(_ stateDir: String) throws -> Int32 {
         let path = stateDir + "/run.lock"
         for _ in 0..<2 {
-            let fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0o644)
+            // The pid and host are written before the lock exists (a temp file linked into place), so
+            // no other run ever reads an empty lock and takes it for a dead one.
+            let temp = path + "." + UUID().uuidString.prefix(8)
+            let tfd = open(temp, O_CREAT | O_EXCL | O_RDWR, 0o644)
+            if tfd >= 0 {
+                let body = "\(getpid())\n\(ProcessInfo.processInfo.hostName)\n"
+                _ = body.withCString { write(tfd, $0, strlen($0)) }
+                close(tfd)
+            }
+            var linked = tfd >= 0 && Darwin.link(temp, path) == 0
+            let linkErr = errno
+            unlink(temp)
+            var fd = linked ? open(path, O_RDWR) : -1
+            // No hard links here (SMB shares refuse them, measured): an exclusive create, written at once.
+            if !linked && tfd >= 0 && linkErr != EEXIST {
+                fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0o644)
+                if fd >= 0 {
+                    let body = "\(getpid())\n\(ProcessInfo.processInfo.hostName)\n"
+                    _ = body.withCString { write(fd, $0, strlen($0)) }
+                    linked = true
+                }
+            }
             if fd >= 0 {
-                let pid = "\(getpid())\n"
-                _ = pid.withCString { write(fd, $0, strlen($0)) }
                 // On the platter before any file: after an unplug, the lock is what tells this
                 // run's half files from good ones.
                 if fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
@@ -881,8 +981,14 @@ public final class Engine {
             }
             // A lock left by a run that died: take it over. A live run: refuse.
             Self.heldLock.lock(); let ours = Self.held.contains(path); Self.heldLock.unlock()
-            if let text = try? String(contentsOfFile: path, encoding: .utf8),
-               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+            let lines = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+            // Another Mac's run (a shared destination): its pid means nothing here. Refused unless
+            // the lock is half a day old (that Mac's run died).
+            if lines.count > 1, lines[1] != ProcessInfo.processInfo.hostName {
+                var lst = stat()
+                let age = lstat(path, &lst) == 0 ? Date().timeIntervalSince1970 - Double(lst.st_mtimespec.tv_sec) : 0
+                if age < 12 * 3600 { throw ArchivistError.refused("Archivist on \(lines[1]) is copying to this destination.") }
+            } else if let pid = lines.first.flatMap({ Int32($0) }),
                pid == getpid() ? ours : (kill(pid, 0) == 0 || errno == EPERM) {
                 throw ArchivistError.refused("Another Archivist run (pid \(pid)) is copying to this destination.")
             }

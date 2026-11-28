@@ -58,13 +58,15 @@ public enum Past {
     /// while the drive has less than `minFree` bytes free. The newest is never removed.
     /// Returns what was removed.
     @discardableResult
-    public static func prune(_ root: String, keepDays: Int?, minFree: Int64, now: Date = Date(),
+    /// `protect`: this run's own folder, never removed whatever its date says (a Mac whose clock
+    /// was wrong stamped it "2020" and the same run pruned what it had just archived).
+    public static func prune(_ root: String, keepDays: Int?, minFree: Int64, now: Date = Date(), protect: Set<String> = [],
                              freeSpace: (String) -> Int64 = Past.free) -> [String] {
         let dated = (try? FileManager.default.contentsOfDirectory(atPath: root))?
             .compactMap { n in stampFormat.date(from: n).map { (n, $0) } }
             .sorted { $0.1 < $1.1 } ?? []
         guard dated.count > 1 else { return [] }
-        var candidates = Array(dated.dropLast())   // never the newest
+        var candidates = Array(dated.dropLast()).filter { !protect.contains($0.0) }   // never the newest, never this run's
         var removed: [String] = []
         func drop(_ name: String) {
             if (try? FileManager.default.removeItem(atPath: root + "/" + name)) != nil { removed.append(name) }
@@ -74,9 +76,15 @@ public enum Past {
             for c in candidates where c.1 < cutoff { drop(c.0) }
             candidates.removeAll { $0.1 < cutoff }
         }
-        while freeSpace(root) < minFree, let oldest = candidates.first {
+        // Room, oldest first, while removing one actually frees room: on a volume whose free space
+        // does not rise (snapshots, purgeable space) the loop would empty the whole history.
+        var before = freeSpace(root)
+        while before < minFree, let oldest = candidates.first {
             drop(oldest.0)
             candidates.removeFirst()
+            let after = freeSpace(root)
+            if after <= before { break }
+            before = after
         }
         return removed
     }

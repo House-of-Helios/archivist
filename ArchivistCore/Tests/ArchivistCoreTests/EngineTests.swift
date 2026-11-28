@@ -835,4 +835,76 @@ final class EngineTests: XCTestCase {
         _ = try engine.run()
         XCTAssertEqual(maxBefore, 10_000, "both names' bytes counted before finishing")
     }
+
+    func testPruneNeverRemovesThisRunsFolderOrEmptiesHistoryWhenRoomDoesNotGrow() throws {
+        let root = (dst as NSString).deletingLastPathComponent + "/prune2"
+        for n in ["2020-01-01 090000", "2026-11-01 000000", "2026-11-20 000000"] {   // a wrong clock stamped the first
+            try FileManager.default.createDirectory(atPath: root + "/" + n, withIntermediateDirectories: true)
+        }
+        let now = Past.stampFormat.date(from: "2026-11-24 120000")!
+        XCTAssertEqual(Past.prune(root, keepDays: 365, minFree: 0, now: now, protect: ["2020-01-01 090000"]), [])
+        // Free space that never rises (snapshots): one removal, then it stops.
+        let removed = Past.prune(root, keepDays: nil, minFree: 100, now: now, protect: ["2020-01-01 090000"], freeSpace: { _ in 0 })
+        XCTAssertEqual(removed, ["2026-11-01 000000"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/2026-11-20 000000"))
+    }
+
+    func testAnExcludedFolderKeepsItsOldBackupUntouched() throws {
+        write("Photos/Raw/a.raw", "raw")
+        write("Photos/b.jpg", "jpg")
+        _ = try backup()
+        var o = Options(); o.excluded = ["Photos/Raw"]
+        let r = try backup(o)
+        XCTAssertEqual(r.retired, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dst + "/Photos/Raw/a.raw"))
+        o.keepDeleted = false
+        _ = try backup(o)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dst + "/Photos/Raw/a.raw"), "not even in mirror mode")
+    }
+
+    func testMirrorModeRefusesToRemoveMostOfTheBackup() throws {
+        for i in 0..<150 { write("f\(i).txt", "x") }
+        _ = try backup()
+        for i in 1..<150 { unlink(src + "/f\(i).txt") }
+        var o = Options(); o.keepDeleted = false
+        XCTAssertThrowsError(try backup(o))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dst + "/f100.txt"))
+    }
+
+    func testADestinationThatLinksIntoTheSourceIsRefused() throws {
+        write("inner/a.txt", "a")
+        let link = (dst as NSString).deletingLastPathComponent + "/into-source"
+        symlink(src + "/inner", link)
+        defer { unlink(link) }
+        XCTAssertThrowsError(try Engine(source: src, destination: link).run())
+        XCTAssertThrowsError(try Engine(source: src, destination: link + "/deeper").run())
+    }
+
+    func testALockedFileAtTheDestinationIsStillArchivedWhenReplaced() throws {
+        write("locked.txt", "v1", mtime: 1_500_000_000)
+        _ = try backup()
+        chflags(dst + "/locked.txt", UInt32(UF_IMMUTABLE))
+        write("locked.txt", "v2", mtime: 1_600_000_000)
+        let r = try backup()
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(try String(contentsOfFile: dst + "/locked.txt", encoding: .utf8), "v2")
+        let past = try XCTUnwrap(r.pastFolder)
+        XCTAssertEqual(try String(contentsOfFile: past + "/locked.txt", encoding: .utf8), "v1")
+        chflags(past + "/locked.txt", 0)
+    }
+
+    func testALockFromAnotherMacIsRespected() throws {
+        write("a.txt", "a")
+        try FileManager.default.createDirectory(atPath: dst + "/" + Names.state, withIntermediateDirectories: true)
+        try "99999\nsome-other-mac.local\n".write(toFile: dst + "/" + Names.state + "/run.lock", atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try backup())
+        unlink(dst + "/" + Names.state + "/run.lock")
+    }
+
+    func testMoveExclusiveNeverReplaces() throws {
+        write("a", "a"); write("b", "b")
+        XCTAssertEqual(Engine.moveExclusive(src + "/a", src + "/b"), EEXIST)
+        XCTAssertEqual(Engine.moveExclusive(src + "/a", src + "/c"), 0)
+        XCTAssertEqual(try String(contentsOfFile: src + "/b", encoding: .utf8), "b")
+    }
 }

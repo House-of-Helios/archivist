@@ -130,7 +130,15 @@ struct Job: Codable, Identifiable, Hashable {
     var ready: Bool { sources.contains { !$0.skip } && destination != nil }
 
     /// Each source lands in its own folder at the destination, named after it.
-    func target(for s: Source) -> String? { destination.map { $0 + "/" + s.name } }
+    func target(for s: Source) -> String? { destination.map { $0 + "/" + folderName(for: s) } }
+    /// The source's folder name at the destination. Two sources of the same name ("Documents"
+    /// from two places) would share one folder and archive each other's files every run: the
+    /// second and later get " 2", " 3"… in the order they are listed.
+    func folderName(for s: Source) -> String {
+        let same = sources.filter { !$0.skip && $0.name == s.name }
+        guard same.count > 1, let i = same.firstIndex(where: { $0.id == s.id }), i > 0 else { return s.name }
+        return "\(s.name) \(i + 1)"
+    }
 
     /// What a source leaves out: every Exclude row that lies inside it, as a path relative to it.
     func excluded(in s: Source) -> Set<String> {
@@ -468,7 +476,7 @@ final class Runner {
         let runs = job.sources.filter { !$0.skip }.compactMap { s in job.target(for: s).map { (s, $0) } }
         order = runs.map(\.0.id)
         if let d = job.destination, let root = job.pastRoot {   // earlier names (_Past, _Archive) -> _📚archive, once
-            for old in Names.legacyPasts where !FileManager.default.fileExists(atPath: root) {
+            for old in Names.legacyPasts where !FileManager.default.fileExists(atPath: root) && !job.sources.contains(where: { job.folderName(for: $0) == old }) {
                 let legacy = d + "/" + old
                 if FileManager.default.fileExists(atPath: legacy) { try? FileManager.default.moveItem(atPath: legacy, toPath: root) }
             }
@@ -507,7 +515,7 @@ final class Runner {
                 opts.keepDeleted = job.keepDeleted
                 opts.keepChanged = job.keepChanged
                 opts.pastRoot = job.pastRoot
-                opts.pastSubfolder = source.name
+                opts.pastSubfolder = job.folderName(for: source)
                 opts.stamp = stamp
                 DispatchQueue.main.async { self.currentSource = source.name; self.currentSourceID = source.id }
                 let engine = Engine(source: src, destination: dst, options: opts)
@@ -573,7 +581,7 @@ final class Runner {
             let summary = parts.joined(separator: ", ")
             DevLog.write(String(format: "backup end: %@ — %@ in %.1f s", job.title, summary, Date().timeIntervalSince(backupStart)))
             if let root = job.pastRoot, !stopped, !self.stopRequested, !gone {
-                let removed = Past.prune(root, keepDays: job.keepDays, minFree: job.makeRoom ? Past.guardSpace(root) : 0)
+                let removed = Past.prune(root, keepDays: job.keepDays, minFree: job.makeRoom ? Past.guardSpace(root) : 0, protect: [stamp])
                 if !removed.isEmpty { DevLog.write("earlier versions removed: \(removed.joined(separator: ", "))") }
             }
             DispatchQueue.main.async {

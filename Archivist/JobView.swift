@@ -371,7 +371,9 @@ struct SourcesPane: View {
                 Spacer()
                 // What this backup will copy, between the title and the count: it lived under the space
                 // bar, and appearing there made the Destination box grow and push the page.
-                let needed = view.needed
+                // Before a backup only: while it runs, the bar and its words say how far it has got
+                // (a number counting down here too was one more moving thing to read).
+                let needed = view.runner.running ? 0 : view.needed
                 if needed > 0 {
                     let free = view.clones ? .max : view.space?.free ?? .max   // clones take no room
                     Text(needed <= free ? "This backup needs \(bytes(needed))" : "Needs \(bytes(needed)), \(bytes(needed - free)) more than is free")
