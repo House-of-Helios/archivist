@@ -301,6 +301,18 @@ public final class Engine {
             changes.makeDirs.removeAll { underUnreadable($0.path) }
             changes.retire.removeAll { underUnreadable($0) }
         }
+        // A folder's custom icon lives in the resource fork of its "Icon\r" file, which size and date
+        // don't see: one copied without it (a failed fork over SMB) looked unchanged forever and the
+        // folder stayed iconless (the Mini, 2026-11-28). They are few: each is checked, and one whose
+        // fork is missing or differs is copied again.
+        let queued = Set(changes.copy.map(\.path))
+        for e in srcEntries where e.kind == .file && (e.path as NSString).lastPathComponent == "Icon\r" && !queued.contains(e.path) {
+            let want = getxattr(source + "/" + e.path, XATTR_RESOURCEFORK_NAME, nil, 0, 0, XATTR_NOFOLLOW)
+            guard want > 0 else { continue }
+            if getxattr(destination + "/" + e.path, XATTR_RESOURCEFORK_NAME, nil, 0, 0, XATTR_NOFOLLOW) != want {
+                changes.copy.append(e); changes.unchanged -= 1
+            }
+        }
         var report = Report(source: src, destination: dst, lanes: lanes, unchanged: changes.unchanged)
         report.sourceBytes = srcEntries.reduce(0) { $0 + ($1.kind == .file ? $1.size : 0) }
         // Not enough room: say so before writing anything (a full disk once took 10 minutes of
@@ -446,6 +458,13 @@ public final class Engine {
                     }
                 }
             }
+        }
+        // The top folder too, last of all: its own dates and Finder details, among them the "has a
+        // custom icon" flag (the backed-up HouseOfHelios folder lost its icon). Not for a whole
+        // drive: a volume's root is no folder to copy.
+        if !isStopped && source != src.mountPoint,
+           copyfile(source, destination, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW)) != 0 {
+            note(ArchivistError.io("copyfile metadata", destination, errno))
         }
         // The lock goes once this returns: what it guarded must be on the disk. A barrier is enough
         // on APFS; elsewhere (HFS+, exFAT, many USB bridges) it may do nothing, so a full flush.

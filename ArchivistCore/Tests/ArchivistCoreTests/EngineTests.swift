@@ -943,4 +943,25 @@ final class EngineTests: XCTestCase {
         for rel in allPaths(src) { assertSame(rel) }
         XCTAssertEqual(try backup().copied, 0, "and a run that lists for itself finds nothing left")
     }
+
+    /// A folder's custom icon: the top folder's "has custom icon" flag arrives, and an Icon file
+    /// that reached the backup without its picture is copied again on the next run.
+    func testFolderIconsArriveAndAMissingIconPictureIsRepaired() throws {
+        write("a.txt", "a")
+        write("Icon\r", "")
+        let fork = [UInt8](repeating: 5, count: 200_000)
+        XCTAssertEqual(setxattr(src + "/Icon\r", XATTR_RESOURCEFORK_NAME, fork, fork.count, 0, XATTR_NOFOLLOW), 0)
+        var info = [UInt8](repeating: 0, count: 32); info[8] = 0x04   // kHasCustomIcon
+        XCTAssertEqual(setxattr(src, "com.apple.FinderInfo", info, 32, 0, XATTR_NOFOLLOW), 0)
+        var o = Options(); o.allowClone = false
+        _ = try backup(o)
+        XCTAssertEqual(getxattr(dst, "com.apple.FinderInfo", nil, 0, 0, XATTR_NOFOLLOW), 32, "the top folder's icon flag")
+        XCTAssertEqual(getxattr(dst + "/Icon\r", XATTR_RESOURCEFORK_NAME, nil, 0, 0, XATTR_NOFOLLOW), fork.count)
+        // A backup made when the picture failed to copy: same size and date, no fork.
+        XCTAssertEqual(removexattr(dst + "/Icon\r", XATTR_RESOURCEFORK_NAME, XATTR_NOFOLLOW), 0)
+        let r = try backup(o)
+        XCTAssertEqual(r.copied, 1)
+        XCTAssertEqual(getxattr(dst + "/Icon\r", XATTR_RESOURCEFORK_NAME, nil, 0, 0, XATTR_NOFOLLOW), fork.count, "repaired")
+        XCTAssertEqual(try backup(o).copied, 0, "and left alone once whole")
+    }
 }
