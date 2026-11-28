@@ -216,6 +216,16 @@ final class JobStore {
         }
     }
     var walkedKey: [Job.ID: String] = [:]
+    /// One walk at a time across backups: the tab in front first, then the waiting ones oldest
+    /// first. The others pause between folders and keep their count (Helios, 2026-11-28).
+    var selectedJob: Job.ID? { didSet { scheduleWalks() } }
+    var walkOrder: [Job.ID] = []
+    let walkTurn = OSAllocatedUnfairLock<Job.ID?>(initialState: nil)   // read by scan threads
+    func scheduleWalks() {
+        walkOrder.removeAll { walks[$0] == nil }
+        let turn = selectedJob.flatMap { walks[$0] != nil ? $0 : nil } ?? walkOrder.first
+        walkTurn.withLock { $0 = turn }
+    }
     var measuringJobs: Set<Job.ID> = []
     var counted: [Source.ID: Int] = [:]
 
@@ -235,6 +245,7 @@ final class JobStore {
         }.map { $0.element }
         let live = job.sources.filter { !$0.skip }.compactMap { surveys[$0.id] }.filter(\.compared)
         runner(for: id).plannedSmall = live.reduce(0) { $0 + $1.smallToCopy }
+        runner(for: id).allSized = job.sources.filter { !$0.skip }.allSatisfy { surveys[$0.id]?.compared == true }
         runner(for: id).plannedBig = live.reduce(0) { $0 + $1.bigBytesToCopy }
         runner(for: id).start(ordered, planned: planned) { [weak self] summary, state, past, total in
             guard let self, let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
@@ -381,6 +392,7 @@ final class Runner {
     var doneSources: Set<Source.ID> = []
     var plannedFiles = 0
     var plannedSmall = 0
+    var allSized = false                 // every source's work known at Start: the % can count work done
     var doneSmall = 0
     var plannedBig: Int64 = 0
     var doneBig: Int64 = 0
@@ -627,10 +639,24 @@ final class Runner {
     }
 
     func fraction(at now: Date) -> Double {
+        if allSized, let w = workFraction() { return w }
         let elapsed = now.timeIntervalSince(started)
         if let left = remaining(at: now), elapsed + left > 0 { return min(1, elapsed / (elapsed + left)) }
         let o = overall
         return o.bytesTotal > 0 ? Double(o.bytes) / Double(o.bytesTotal) : 0
+    }
+
+    /// Work done over all the work, small files and big megabytes each priced at this run's
+    /// measured rate: a wrong early time estimate no longer holds the % at 1% after a whole
+    /// folder is done (Helios, 2026-11-28). Only when every source's work was known at Start.
+    func workFraction() -> Double? {
+        let small = Double(doneSmall + progress.smallDone)
+        let bigMB = Double(doneBig + progress.bigBytesDone + progress.inFlight) / 1e6
+        let smallTotal = Double(max(plannedSmall, doneSmall + progress.smallTotal))
+        let bigTotal = Double(max(plannedBig, doneBig + progress.bigBytesTotal)) / 1e6
+        let total = smallTotal * secPerSmall + bigTotal * secPerMB
+        guard total > 0 else { return nil }
+        return min(1, (small * secPerSmall + bigMB * secPerMB) / total)
     }
 
     /// "6:15", "1 h 05 min", "40 s".

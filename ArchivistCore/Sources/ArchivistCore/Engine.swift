@@ -927,11 +927,12 @@ public struct Survey: Sendable {
     /// Just the source's size: a local scan, quick, so the window can size things before the
     /// (possibly slow) comparison with the destination finishes.
     /// `stop` true ends the walk and throws CancellationError: a half-walked tree is no size at all.
-    public static func size(of source: String, excluded: Set<String> = [], patterns: [String] = [], stop: (() -> Bool)? = nil) throws -> Survey {
+    public static func size(of source: String, excluded: Set<String> = [], patterns: [String] = [], stop: (() -> Bool)? = nil, pause: (() -> Bool)? = nil) throws -> Survey {
         var s = Survey()
         var src = TreeScanner(excluded: excluded)
         src.patterns = patterns + Options.alwaysLeftOut
         src.shouldStop = stop
+        src.shouldPause = pause
         let entries = try src.scan(source).entries
         if stop?() == true { throw CancellationError() }
         for e in entries where e.kind == .file { s.files += 1; s.bytes += e.size }
@@ -941,7 +942,7 @@ public struct Survey: Sendable {
 
     /// One walk of the source serves both: `onSize` gets the size as soon as the source is
     /// walked, before the (possibly slow) destination walk; `onCount` the files found so far.
-    public static func of(source: String, destination: String, excluded: Set<String> = [], patterns: [String] = [], stop: (() -> Bool)? = nil,
+    public static func of(source: String, destination: String, excluded: Set<String> = [], patterns: [String] = [], stop: (() -> Bool)? = nil, pause: (() -> Bool)? = nil,
                           onSize: ((Survey) -> Void)? = nil, onCount: ((Int) -> Void)? = nil) throws -> Survey {
         var s = Survey()
         // The same root names the run leaves out: a source that is itself a backup keeps its own
@@ -952,6 +953,7 @@ public struct Survey: Sendable {
                               skipRootNames: (wholeDrive ? Drive.systemRootNames : []).union([Names.past, Names.state] + (sourceIsBackup ? Names.legacyPasts : [])))
         src.patterns = patterns + Options.alwaysLeftOut
         src.shouldStop = stop
+        src.shouldPause = pause
         src.onCount = onCount
         let (entries, _) = try src.scan(source)
         if stop?() == true { throw CancellationError() }
@@ -973,6 +975,7 @@ public struct Survey: Sendable {
         }
         dst.patterns = patterns + Options.alwaysLeftOut
         dst.shouldStop = stop
+        dst.shouldPause = pause
         let (dEntries, _) = try dst.scan(destination)
         if stop?() == true { throw CancellationError() }
         let window = (try? Drive.of(path: source).mtimeWindow(with: Drive.of(path: destination))) ?? 1

@@ -792,4 +792,17 @@ final class EngineTests: XCTestCase {
         let (entries, _) = try scanner.scan(src)
         XCTAssertLessThan(entries.filter { $0.kind == .file }.count, 300, "stopped partway through the level")
     }
+
+    func testAPausedScanWaitsAndThenFinishesWithEverything() throws {
+        for d in 0..<50 { write("p/d\(d)/f.txt", "x") }
+        var scanner = TreeScanner()
+        scanner.width = 2
+        let gate = NSLock(); var paused = true
+        scanner.shouldPause = { gate.lock(); defer { gate.unlock() }; return paused }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { gate.lock(); paused = false; gate.unlock() }
+        let t = Date()
+        let (entries, _) = try scanner.scan(src)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(t), 0.4, "it waited while paused")
+        XCTAssertEqual(entries.filter { $0.kind == .file }.count, 50, "and kept going to the end, nothing lost")
+    }
 }

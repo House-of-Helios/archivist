@@ -31,6 +31,9 @@ public struct TreeScanner {
     public private(set) var unreadable: [String] = []
     /// Asked between folders: true ends the scan early (Stop must not wait out a million-file walk).
     public var shouldStop: (() -> Bool)?
+    /// While true, the scan waits between folders and keeps what it has (the window counts one
+    /// backup at a time: the tab in front; the others wait their turn instead of starting over).
+    public var shouldPause: (() -> Bool)?
     /// Files found so far, after each level of the tree: a long walk shows it is moving.
     public var onCount: ((Int) -> Void)?
 
@@ -67,10 +70,13 @@ public struct TreeScanner {
         // number and Stop seemed hung until the level ended (the Mini, 2026-11-28).
         let tally = NSLock()
         var running = 0, lastShown = Date.distantPast
-        let stop = shouldStop, count = onCount
+        let stop = shouldStop, count = onCount, pause = shouldPause
+        func waitTurn() { while pause?() == true && stop?() != true { usleep(100_000) } }
         while !level.isEmpty {
+            waitTurn()
             if stop?() == true { break }
             let results = TreeScanner.map(level, width: width) { rel -> Listing in
+                waitTurn()
                 if stop?() == true { return Listing(stopped: true) }
                 let l = me.listOne(rel, root: root, rootDev: rootDev)
                 let files = l.entries.reduce(0) { $0 + ($1.kind == .file ? 1 : 0) }

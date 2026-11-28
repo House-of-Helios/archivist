@@ -191,7 +191,7 @@ enum DevControl {
                                 "mbPerSecond": r.bytesPerSecond / 1e6, "source": r.currentSource ?? "",
                                 "eta": r.remaining(at: Date()) ?? -1, "finishing": r.finishing,
                                 "doneSources": j.sources.filter { r.doneSources.contains($0.id) }.map(\.name),
-                                "sourceBytes": [r.progress.bytesDone, r.progress.bytesTotal]]
+                                "sourceBytes": [r.progress.bytesDone, r.progress.bytesTotal], "percent": Int(r.fraction(at: Date()) * 100)]
             }
             return d
         }

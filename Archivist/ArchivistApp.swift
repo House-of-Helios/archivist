@@ -49,7 +49,10 @@ struct RootView: View {
             }
         }
         .background(Palette.ground.ignoresSafeArea())   // paper to every edge: no strip at the smallest size
-        .onChange(of: selection) { _, id in if let id { lastTab = id.uuidString } }
+        .onChange(of: selection, initial: true) { _, id in
+            if let id { lastTab = id.uuidString }
+            store.selectedJob = id   // its count goes first; the others wait their turn
+        }
         .onChange(of: store.jobs.map(\.id)) { _, ids in
             if let id = selection, ids.contains(id) { return }
             selection = ids.first ?? store.add().id   // never a blank window: the first tab left, or a new one

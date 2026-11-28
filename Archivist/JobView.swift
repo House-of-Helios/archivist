@@ -196,19 +196,21 @@ struct JobView: View {
         // comparison with the destination. An edit or Start cancels the walk (kick), so walks
         // never stack, and a backup started now walks the tree once, itself.
         let store = store, id = job.id
+        let turn = store.walkTurn
+        let pause: @Sendable () -> Bool = { turn.withLock { $0 } != id }
         store.measuringJobs.insert(id)
         defer { if !Task.isCancelled { store.measuringJobs.remove(id) } }
         for s in j.sources {
             let t = Date()
             if s.skip {   // an Exclude row is never compared: it isn't copied
                 guard store.surveys[s.id] == nil else { continue }
-                if let size = await JobView.walk({ stop in try Survey.size(of: s.readPath, excluded: j.excluded(in: s), patterns: s.namesLeftOut, stop: stop) }) {
+                if let size = await JobView.walk({ stop in try Survey.size(of: s.readPath, excluded: j.excluded(in: s), patterns: s.namesLeftOut, stop: stop, pause: pause) }) {
                     store.surveys[s.id] = size
                 }
             } else {
                 let target = j.target(for: s) ?? "/nonexistent-archivist-destination"
                 let full = await JobView.walk({ stop in
-                    try Survey.of(source: s.readPath, destination: target, excluded: j.excluded(in: s), patterns: s.namesLeftOut, stop: stop,
+                    try Survey.of(source: s.readPath, destination: target, excluded: j.excluded(in: s), patterns: s.namesLeftOut, stop: stop, pause: pause,
                                   onSize: { size in DispatchQueue.main.async { if store.surveys[s.id]?.compared != true { store.surveys[s.id] = size } } },
                                   onCount: { n in DispatchQueue.main.async { store.counted[s.id] = n } })
                 })
@@ -251,8 +253,10 @@ struct JobView: View {
         }
         store.walks[id]?.task.cancel()
         let token = UUID()
-        let task = Task { await refresh(); if store.walks[id]?.token == token { store.walks[id] = nil } }
+        let task = Task { await refresh(); if store.walks[id]?.token == token { store.walks[id] = nil; store.scheduleWalks() } }
         store.walks[id] = (key, token, task)
+        store.walkOrder.removeAll { $0 == id }; store.walkOrder.append(id)
+        store.scheduleWalks()
     }
 
     /// Every source compared, or the walking is over. Start never waits for it: the backup
