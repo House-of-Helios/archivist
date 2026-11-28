@@ -175,6 +175,7 @@ enum DevControl {
             // Each source row as the window reads it: size, what is still to copy, and whether what is
             // left is only live or unreadable files (shown "up to date" with an info dot).
             d["walking"] = store.walks[j.id] != nil
+            d["needed"] = JobView(storeOverride: store, jobID: j.id).needed
             if let dest = j.destination { d["destinationKnown"] = store.drives[dest] != nil && store.spaces[dest] != nil }
             d["rows"] = j.sources.map { s -> [String: Any] in
                 var row: [String: Any] = ["name": s.name, "skip": s.skip]
@@ -191,7 +192,7 @@ enum DevControl {
                                 "mbPerSecond": r.bytesPerSecond / 1e6, "source": r.currentSource ?? "",
                                 "eta": r.remaining(at: Date()) ?? -1, "finishing": r.finishing,
                                 "doneSources": j.sources.filter { r.doneSources.contains($0.id) }.map(\.name),
-                                "sourceBytes": [r.progress.bytesDone, r.progress.bytesTotal], "percent": Int(r.fraction(at: Date()) * 100)]
+                                "sourceBytes": [r.progress.bytesDone, r.progress.bytesTotal], "percent": Int(r.steadyFraction(at: Date()) * 100)]
             }
             return d
         }

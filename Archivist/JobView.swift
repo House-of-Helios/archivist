@@ -225,6 +225,24 @@ struct JobView: View {
         if !Task.isCancelled { store.walkedKey[id] = refreshKey }
     }
 
+    /// What this backup still has to copy, one number for the header, the space bar and its warning:
+    /// while running, what is left of the run; before, every measured source's bytes to copy,
+    /// minus the live and unreadable files its row already calls up to date.
+    var needed: Int64 {
+        if runner.running { let o = runner.overall; return max(0, o.bytesTotal - o.bytes) }
+        let j = job
+        return j.sources.filter { !$0.skip }.reduce(Int64(0)) { sum, s in
+            guard let v = surveys[s.id], v.compared, SourceRow.settled(job: j, source: s, survey: v) == nil else { return sum }
+            return sum + v.bytesToCopy
+        }
+    }
+    /// Every source on the destination's own APFS volume: copies are clones and take no room.
+    var clones: Bool {
+        guard let dest = drive(job.destination) else { return false }
+        let live = job.sources.filter { !$0.skip }
+        return !live.isEmpty && live.allSatisfy { drive($0.readPath)?.canClone(to: dest) == true }
+    }
+
     /// The destination's drive, room and presence, even while a backup runs; into the store, so
     /// every tab of this destination shows them at once.
     func refreshDestination() async {
@@ -344,7 +362,8 @@ struct SourcesPane: View {
 
     var body: some View {
         let job = view.job
-        let total = job.sources.filter { !$0.skip }.compactMap { view.surveys[$0.id]?.bytes }.reduce(0, +)
+        let live = job.sources.filter { !$0.skip }
+        let total = live.compactMap { view.surveys[$0.id]?.bytes }.reduce(0, +)
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {   // centred in a fixed row, like Destination's: the titles' tops line up
                 Text("Sources").font(Typeface.title(24)).foregroundStyle(Palette.ink)
@@ -352,9 +371,9 @@ struct SourcesPane: View {
                 Spacer()
                 // What this backup will copy, between the title and the count: it lived under the space
                 // bar, and appearing there made the Destination box grow and push the page.
-                let needed = job.sources.filter { !$0.skip }.compactMap { view.surveys[$0.id] }.filter(\.compared).reduce(Int64(0)) { $0 + $1.bytesToCopy }
+                let needed = view.needed
                 if needed > 0 {
-                    let free = view.space?.free ?? .max
+                    let free = view.clones ? .max : view.space?.free ?? .max   // clones take no room
                     Text(needed <= free ? "This backup needs \(bytes(needed))" : "Needs \(bytes(needed)), \(bytes(needed - free)) more than is free")
                         .font(Typeface.text(13, needed <= free ? .regular : .semibold))
                         .foregroundStyle(needed <= free ? Palette.soft : Palette.warn)
@@ -370,9 +389,10 @@ struct SourcesPane: View {
                 }
                 if needed > 0 { Spacer() }
                 if !job.sources.isEmpty {
-                    // No size until one is known: "Zero KB" while a folder was still being sized read as empty.
-                    let sized = job.sources.contains { !$0.skip && view.surveys[$0.id] != nil }
-                    (Text("\(job.sources.count) \(job.sources.count == 1 ? "item" : "items")" + (sized ? ", " : ""))
+                    // The rows that are backed up (Exclude rows are not), and their size once every one is
+                    // measured: a part-way total read as the final one.
+                    let sized = !live.isEmpty && live.allSatisfy { view.surveys[$0.id] != nil }
+                    (Text("\(live.count) \(live.count == 1 ? "item" : "items")" + (sized ? ", " : ""))
                      + Text(sized ? bytes(total) : "").fontWeight(.semibold).foregroundColor(Palette.ink))
                         .font(Typeface.text(13)).foregroundStyle(Palette.soft)
                         .offset(y: 1.5)
@@ -490,8 +510,8 @@ struct SourceRow: View {
     private var settled: (live: Int, unreadable: [String])? { SourceRow.settled(job: view.job, source: source, survey: survey) }
 
     static func settled(job: Job, source: Source, survey: Survey?) -> (live: Int, unreadable: [String])? {
-        guard let v = survey, v.compared, v.destinationExists, v.toCopy > 0, v.pending.count == v.toCopy,
-              let start = job.lastStart?.timeIntervalSince1970, let end = job.lastRun?.timeIntervalSince1970 else { return nil }
+        guard let v = survey, v.compared, v.destinationExists, v.toCopy > 0, v.toRetire == 0, v.pending.count == v.toCopy,
+              let start = job.lastStart?.timeIntervalSince1970, let end = (job.lastGood ?? job.lastRun)?.timeIntervalSince1970 else { return nil }
         let skipped = Set(job.lastSkipped[source.id.uuidString] ?? [])
         var live = 0, unreadable: [String] = []
         for (path, mtime) in v.pending {
@@ -512,7 +532,7 @@ struct SourceRow: View {
         if !v.compared { return "\(size), calculating…" }
         if settled != nil { return "\(size), up to date" }
         if !v.destinationExists { return "\(size), not backed up yet" }
-        if v.toCopy == 0 { return "\(size), up to date" }
+        if v.toCopy == 0 { return v.toRetire > 0 ? "\(size), small changes not backed up yet" : "\(size), up to date" }   // deletions too
         if v.bytesToCopy >= v.bytes { return "\(size), not backed up yet" }   // everything is new: the same size twice says nothing
         return v.bytesToCopy > 0 ? "\(size), \(bytes(v.bytesToCopy)) not backed up yet" : "\(size), small changes not backed up yet"
     }
@@ -521,7 +541,7 @@ struct SourceRow: View {
         if Access.shared.isWaiting(source.readPath) { return Palette.warn }
         guard let v = survey, v.compared, !source.skip else { return Palette.soft }
         if settled != nil { return Palette.good }
-        return !v.destinationExists || v.toCopy > 0 ? Palette.due : Palette.good   // red: still to copy; green: up to date
+        return !v.destinationExists || v.toCopy > 0 || v.toRetire > 0 ? Palette.due : Palette.good   // red: still to copy; green: up to date
     }
 
 }
@@ -556,7 +576,7 @@ struct DestinationPane: View {
     var body: some View {
         let job = view.job
         let d = view.drive(job.destination)
-        let needed = job.sources.filter { !$0.skip }.compactMap { view.surveys[$0.id] }.filter(\.compared).reduce(Int64(0)) { $0 + $1.bytesToCopy }
+        let needed = view.clones ? 0 : view.needed
         VStack(alignment: .leading, spacing: 0) {
             ZStack {   // the title centred over the picture below; the gear keeps the right edge
                 Text("Destination").font(Typeface.title(24)).foregroundStyle(Palette.ink)
@@ -629,7 +649,7 @@ struct DestinationPane: View {
                     }
                 }
                 .buttonStyle(.plain).frame(maxWidth: .infinity).padding(.top, 8)
-                Text("Last backup: " + (job.lastRun.map { lastWords($0, job.lastBytes) } ?? "—"))
+                Text("Last backup: " + ((job.lastGood ?? job.lastRun).map { lastWords($0, job.lastBytes) } ?? "—"))   // the last one that ran to its end
                     .font(Typeface.text(12)).foregroundStyle(Palette.soft).frame(maxWidth: .infinity).padding(.top, 3)
             } else {
                 DropHint(icon: job.icon, text: "Drop the destination folder here", action: view.chooseDestination)
@@ -732,10 +752,16 @@ struct BottomBar: View {
 
     var body: some View {
         let job = view.job
-        // Real sizes only: until every source's size is known, a plain track instead of made-up chunks.
-        let known = job.sources.filter { !$0.skip }.allSatisfy { view.surveys[$0.id] != nil }
-        let chunks = known ? view.sortedSources.filter { !$0.skip }.reversed().map { (s: $0, b: max(view.surveys[$0.id]?.bytes ?? 1, 1)) } : []
-        let total = max(chunks.reduce(Int64(0)) { $0 + $1.b }, 1)
+        // Each chunk is its source's share of this backup's work (bytes to copy + a per-file cost),
+        // the same measure as its fill, the % and the time left. Until every source is compared, a
+        // plain track instead of made-up chunks.
+        let r0 = view.runner
+        let known = job.sources.filter { !$0.skip }.allSatisfy { view.surveys[$0.id]?.compared == true }
+        let chunks = known ? view.sortedSources.filter { !$0.skip }.reversed().map { s -> (s: Source, b: Double) in
+            let v = view.surveys[s.id]
+            return (s, max(r0.work(files: v?.toCopy ?? 0, bytes: v?.bytesToCopy ?? 0), 1))
+        } : []
+        let total = max(chunks.reduce(0.0) { $0 + $1.b }, 1)
         TimelineView(.periodic(from: .now, by: view.runner.running && view.runner.remaining(at: .now) == nil ? 0.25 : 1)) { tl in
             let r = view.runner
             let estimating = r.running && !r.finishing && r.remaining(at: tl.date) == nil
@@ -744,7 +770,7 @@ struct BottomBar: View {
                 // Each chunk at least 4 pt, the rest shared by size: the chunks add up to the bar exactly
                 // (a 4 pt floor on top of the shares overflowed the bar and clipped its right end).
                 let floorW = 4.0, spare = max(0, w - floorW * Double(chunks.count))
-                let widths = Dictionary(uniqueKeysWithValues: chunks.map { ($0.s.id, floorW + spare * Double($0.b) / Double(total)) })
+                let widths = Dictionary(uniqueKeysWithValues: chunks.map { ($0.s.id, floorW + spare * $0.b / total) })
                 VStack(alignment: .leading, spacing: 0) {
                     ZStack(alignment: .leading) {
                         if chunks.isEmpty { Rectangle().fill(Palette.rule) }

@@ -68,7 +68,9 @@ public struct Options: Sendable {
 }
 
 public struct Progress: Sendable {
-    public enum Stage: Sendable { case looking, copying }
+    /// finishing: every file has been dealt with (copied, linked, failed or left for next time);
+    /// folder dates and the flush remain. The window shows "Finishing…" from here.
+    public enum Stage: Sendable { case looking, copying, finishing }
     public var stage: Stage = .looking
     public var filesDone = 0, filesTotal = 0
     public var bytesDone: Int64 = 0, bytesTotal: Int64 = 0
@@ -91,6 +93,7 @@ public struct Report: Sendable {
     public var unchanged = 0
     public var problems: [String] = []
     public var failed: [String] = []      // relative paths of files that could not be copied (the window shows them apart)
+    public var inUse: [String] = []       // changing all through the run (logs, databases): copied next time, not a problem
     public var seconds = 0.0
     public var pastFolder: String?
     public var stopped = false
@@ -115,6 +118,7 @@ public final class Engine {
     private var progress = Progress()
     private var problems: [String] = []
     private var failed: [String] = []
+    private var inUse: [String] = []
     private var retired = 0
     private var copied = 0
     private var copiedBytes: Int64 = 0
@@ -168,17 +172,14 @@ public final class Engine {
         defer { if lockFD >= 0 { releaseRunLock(lockFD, stateDir) } }
 
         // Scans. AppleDouble `._` twins on FAT-family drives belong to macOS, not the person.
-        let fat: Set = ["exfat", "msdos"]
+        let fat = Engine.fat
         // A source that is itself an Archivist backup keeps its own _Archive and .archivist: they
         // belong to that backup, so they are never copied (backing up a backup is normal; the
         // race found the old refusal copied nothing).
         // The earlier names (_Past, _Archive) count as Archivist's only in a source that is itself
         // a backup (it has .archivist): anywhere else they are the person's own folders (a race
         // found a folder's own _Past left out of every backup).
-        let sourceIsBackup = FileManager.default.fileExists(atPath: source + "/" + Names.state)
-        var srcScanner = TreeScanner(excluded: options.excluded,
-                                     skipRootNames: (source == src.mountPoint ? Drive.systemRootNames : []).union([Names.past, Names.state] + (sourceIsBackup ? Names.legacyPasts : [])))
-        srcScanner.skipAppleDouble = fat.contains(src.fileSystem)
+        var srcScanner = Survey.sourceScanner(source, excluded: options.excluded)   // the window's numbers use the same rule
         srcScanner.patterns = options.patterns + Options.alwaysLeftOut
         // The destination skips exactly what the source skips (plus our own folders), so every
         // destination entry the source also has is compared, and a stray symlink is retired.
@@ -337,7 +338,7 @@ public final class Engine {
         if isStopped {   // stopped: finished files are already renamed whole; flush them and go
             fullSync(lockFD)
             report.copied = copied; report.bytes = copiedBytes; report.retired = retired
-            report.problems = problems; report.failed = failed; report.seconds = Date().timeIntervalSince(start); report.stopped = true
+            report.problems = problems; report.failed = failed; report.inUse = inUse; report.seconds = Date().timeIntervalSince(start); report.stopped = true
             report.sourceGone = sourceGone
             report.pastFolder = retired > 0 ? pastFolder : nil
             return report
@@ -347,6 +348,16 @@ public final class Engine {
             runLane(busy, width: 1, cloneOK: cloneOK)
         }
         for (e, first) in linkLater { link(e, to: firstOfInode[e.inode] ?? first) }
+        // Every file dealt with: copied, linked, failed or left for next time. The counts close
+        // here, so the % reaches 100 and the window says "Finishing…" for the folder dates and
+        // the flush (failed and busy files never counted as done before, and the run sat at 98%).
+        lock.lock()
+        progress.filesDone = progress.filesTotal; progress.bytesDone = progress.bytesTotal
+        progress.smallDone = progress.smallTotal; progress.bigBytesDone = progress.bigBytesTotal
+        progress.inFlight = 0; progress.stage = .finishing
+        let closed = progress
+        lock.unlock()
+        onProgress?(closed)
 
         // Folder dates and metadata last (writing files inside changed them), deepest level
         // first: a parent's mode or ACL may shut its children once applied. Within a level the
@@ -374,6 +385,7 @@ public final class Engine {
         report.retired = retired
         report.problems = problems
         report.failed = failed
+        report.inUse = inUse
         report.seconds = Date().timeIntervalSince(start)
         report.stopped = isStopped
         report.pastFolder = retired > 0 ? pastFolder : nil
@@ -384,6 +396,7 @@ public final class Engine {
 
 
     private var sourceACLsScanned = true
+    static let fat: Set = ["exfat", "msdos"]   // no xattrs: AppleDouble `._` twins stand in
     private var trimmed = false
     private var sourceGone = false
 
@@ -650,7 +663,7 @@ public final class Engine {
                 unlink(temp)
                 if attempt == 4 {   // in use right now: once more at the end of the run, then the next backup
                     lock.lock(); let later = !retryingBusy; if later { busy.append(e) }; lock.unlock()
-                    if !later { note(ArchivistError.changedDuringCopy(e.path)) }
+                    if !later { inUse.append(e.path) }   // still changing at the end: live, copied next backup
                 }
                 continue
             }
@@ -748,7 +761,11 @@ public final class Engine {
         var st = stat()
         if lstat(target, &st) == 0 && options.keepChanged && !suspect.contains(e.path) && !retire(e.path, gone: false) { unlink(temp); return }
         if rename(temp, target) != 0 { note(ArchivistError.io("rename", target, errno)); unlink(temp); return }
-        lock.lock(); copied += 1; progress.filesDone += 1; progress.smallDone += 1; let p = progress; lock.unlock()
+        lock.lock()
+        copied += 1; progress.filesDone += 1; progress.bytesDone += e.size   // counted in the totals: counted when done
+        if e.size < options.bigFile { progress.smallDone += 1 } else { progress.bigBytesDone += e.size }
+        let p = progress
+        lock.unlock()
         onProgress?(p)
     }
 
@@ -923,13 +940,25 @@ public struct Survey: Sendable {
     /// shortcut: filled only up to `pendingLimit` files; past that the window shows the plain count.
     public var pending: [String: Double] = [:]
     public static let pendingLimit = 2000
+    public var toRetire = 0                // files and folders gone from the source: the run moves them to _📚archive
+
+    /// The root names a run leaves out of a source, and whether it is on FAT (AppleDouble `._`
+    /// twins skipped): one rule for the run and for the window's numbers.
+    static func sourceScanner(_ source: String, excluded: Set<String>) -> TreeScanner {
+        let sourceIsBackup = FileManager.default.fileExists(atPath: source + "/" + Names.state)
+        let drive = try? Drive.of(path: source)
+        var src = TreeScanner(excluded: excluded,
+                              skipRootNames: (drive?.mountPoint == source ? Drive.systemRootNames : []).union([Names.past, Names.state] + (sourceIsBackup ? Names.legacyPasts : [])))
+        src.skipAppleDouble = drive.map { Engine.fat.contains($0.fileSystem) } ?? false
+        return src
+    }
 
     /// Just the source's size: a local scan, quick, so the window can size things before the
     /// (possibly slow) comparison with the destination finishes.
     /// `stop` true ends the walk and throws CancellationError: a half-walked tree is no size at all.
     public static func size(of source: String, excluded: Set<String> = [], patterns: [String] = [], stop: (() -> Bool)? = nil, pause: (() -> Bool)? = nil) throws -> Survey {
         var s = Survey()
-        var src = TreeScanner(excluded: excluded)
+        var src = Survey.sourceScanner(source, excluded: excluded)
         src.patterns = patterns + Options.alwaysLeftOut
         src.shouldStop = stop
         src.shouldPause = pause
@@ -945,12 +974,7 @@ public struct Survey: Sendable {
     public static func of(source: String, destination: String, excluded: Set<String> = [], patterns: [String] = [], stop: (() -> Bool)? = nil, pause: (() -> Bool)? = nil,
                           onSize: ((Survey) -> Void)? = nil, onCount: ((Int) -> Void)? = nil) throws -> Survey {
         var s = Survey()
-        // The same root names the run leaves out: a source that is itself a backup keeps its own
-        // archive out, a whole drive its system folders (or the row counts files never copied).
-        let sourceIsBackup = FileManager.default.fileExists(atPath: source + "/" + Names.state)
-        let wholeDrive = (try? Drive.of(path: source))?.mountPoint == source
-        var src = TreeScanner(excluded: excluded,
-                              skipRootNames: (wholeDrive ? Drive.systemRootNames : []).union([Names.past, Names.state] + (sourceIsBackup ? Names.legacyPasts : [])))
+        var src = Survey.sourceScanner(source, excluded: excluded)
         src.patterns = patterns + Options.alwaysLeftOut
         src.shouldStop = stop
         src.shouldPause = pause
@@ -961,7 +985,7 @@ public struct Survey: Sendable {
         if let onSize { var size = s; size.compared = false; onSize(size) }
         s.destinationExists = FileManager.default.fileExists(atPath: destination)
         guard s.destinationExists else {
-            let files = entries.filter { $0.kind != .directory }, bigFile = Options().bigFile
+            let files = entries.filter { $0.kind == .file || $0.kind == .symlink }, bigFile = Options().bigFile   // what Compare copies
             s.toCopy = files.count; s.bytesToCopy = s.bytes
             s.smallToCopy = files.filter { $0.size < bigFile }.count
             s.bigBytesToCopy = files.filter { $0.size >= bigFile }.reduce(0) { $0 + $1.size }
@@ -974,6 +998,7 @@ public struct Survey: Sendable {
             } else { dst.skipRootNames.insert(name) }
         }
         dst.patterns = patterns + Options.alwaysLeftOut
+        dst.skipAppleDouble = (try? Drive.of(path: destination)).map { Engine.fat.contains($0.fileSystem) } ?? false
         dst.shouldStop = stop
         dst.shouldPause = pause
         let (dEntries, _) = try dst.scan(destination)
@@ -982,6 +1007,7 @@ public struct Survey: Sendable {
         let c = Compare.changes(source: entries, destination: dEntries, mtimeWindow: window)
         s.toCopy = c.copy.count
         s.bytesToCopy = c.bytes
+        s.toRetire = c.retire.count
         if c.copy.count <= Survey.pendingLimit { for e in c.copy { s.pending[e.path] = e.mtime } }
         let bigFile = Options().bigFile
         s.smallToCopy = c.copy.filter { $0.size < bigFile }.count

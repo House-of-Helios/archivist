@@ -45,7 +45,6 @@ enum Snapshot {
         running.progress.bytesDone = 480_000_000; running.progress.bytesTotal = 701_600_000
         running.bytesPerSecond = 34_500_000
         running.progress.stage = .copying
-        running.eta = 255
         running.debugAnchor(255)
         running.currentSource = "Workouts"
         running.pace = 0.3

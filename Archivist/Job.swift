@@ -78,6 +78,7 @@ struct Job: Codable, Identifiable, Hashable {
     var lastPast: String?
     var lastBytes: Int64?                            // size of the last backup's source, for "Last backup: date, size"
     var lastStart: Date?                             // when the last finished backup started: files changed after it are live, not missed
+    var lastGood: Date?                              // when the last backup that ran to its end finished: "Last backup", with lastBytes
     var lastSkipped: [String: [String]] = [:]        // source id → files the last backup could not read (bounded at 200 each)
     var icon: String = Job.icons.randomElement()!   // a picture per backup, so a glance tells them apart
     var color: String = Nippon.colors.randomElement()!.hex
@@ -121,7 +122,7 @@ struct Job: Codable, Identifiable, Hashable {
     mutating func takeResults(from other: Job) {
         if (other.lastRun ?? .distantPast) > (lastRun ?? .distantPast) {
             lastRun = other.lastRun; lastResult = other.lastResult; lastState = other.lastState; lastPast = other.lastPast
-            lastBytes = other.lastBytes; lastStart = other.lastStart; lastSkipped = other.lastSkipped
+            lastBytes = other.lastBytes; lastStart = other.lastStart; lastSkipped = other.lastSkipped; lastGood = other.lastGood
         }
         destinationSince = other.destinationSince
     }
@@ -154,6 +155,7 @@ struct Job: Codable, Identifiable, Hashable {
         lastPast = try c.decodeIfPresent(String.self, forKey: .lastPast)
         lastBytes = try c.decodeIfPresent(Int64.self, forKey: .lastBytes)
         lastStart = try c.decodeIfPresent(Date.self, forKey: .lastStart)
+        lastGood = try c.decodeIfPresent(Date.self, forKey: .lastGood)
         lastSkipped = try c.decodeIfPresent([String: [String]].self, forKey: .lastSkipped) ?? [:]
         schedule = (try? c.decodeIfPresent(Schedule.self, forKey: .schedule)) ?? .byHand   // older shapes fall back
         destinationKind = try c.decodeIfPresent(DriveKind.self, forKey: .destinationKind)
@@ -246,13 +248,17 @@ final class JobStore {
         let live = job.sources.filter { !$0.skip }.compactMap { surveys[$0.id] }.filter(\.compared)
         runner(for: id).plannedSmall = live.reduce(0) { $0 + $1.smallToCopy }
         runner(for: id).plannedBig = live.reduce(0) { $0 + $1.bigBytesToCopy }
+        // Each source's own plan: the totals add the plans of the sources still to come to what the
+        // done and current ones really hold, so a source bigger than its survey moves nothing back.
+        runner(for: id).plan = Dictionary(uniqueKeysWithValues: job.sources.filter { !$0.skip }.compactMap { s in
+            surveys[s.id].flatMap { $0.compared ? (s.id, (files: $0.toCopy, bytes: $0.bytesToCopy)) : nil } })
         runner(for: id).start(ordered, planned: planned) { [weak self] summary, state, past, total in
             guard let self, let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
             var j = self.jobs[i]
             j.lastResult = summary; j.lastState = state; j.lastPast = past ?? j.lastPast; j.lastRun = Date()
             // Only a backup that ran to its end: a stopped one counted only the sources it finished
             // ("Last backup: …, Zero KB" after a Stop).
-            if let done = self.runner(for: id).finished { j.lastStart = done.start; j.lastSkipped = done.skipped; j.lastBytes = total }
+            if let done = self.runner(for: id).finished { j.lastStart = done.start; j.lastSkipped = done.skipped; j.lastBytes = total; j.lastGood = j.lastRun }
             self.update(j)
         }
     }
@@ -397,15 +403,24 @@ final class Runner {
     var doneFiles = 0
     var plannedBytes: Int64 = 0
     var doneBytes: Int64 = 0
-    /// Across every source: (files, bytes) done and in total.
+    @ObservationIgnored var plan: [Source.ID: (files: Int, bytes: Int64)] = [:]
+    @ObservationIgnored private var order: [Source.ID] = []
+    /// Across every source: (files, bytes) done and in total. The total is what the finished
+    /// sources really held, plus the current one (its plan until it has looked), plus the plans
+    /// of those still to come.
     var overall: (files: Int, filesTotal: Int, bytes: Int64, bytesTotal: Int64) {
         let f = doneFiles + progress.filesDone, b = doneBytes + progress.bytesDone + progress.inFlight
-        return (f, max(plannedFiles, doneFiles + progress.filesTotal, f), b, max(plannedBytes, doneBytes + progress.bytesTotal, b))
+        let looked = progress.stage != .looking
+        var tf = doneFiles + (looked ? progress.filesTotal : 0), tb = doneBytes + (looked ? progress.bytesTotal : 0)
+        for id in order where !doneSources.contains(id) && !(looked && id == currentSourceID) {
+            tf += plan[id]?.files ?? 0; tb += plan[id]?.bytes ?? 0
+        }
+        return (f, max(tf, f), b, max(tb, b))
     }
-    /// Every file copied, the run still flushing and setting folder dates.
+    /// Every file of every source dealt with, the last one flushing and setting folder dates
+    /// (the engine says so: failed and busy files never counted as copied, and the run sat at 98%).
     var finishing: Bool {
-        let o = overall
-        return running && progress.stage == .copying && o.filesTotal > 0 && o.files >= o.filesTotal
+        running && progress.stage == .finishing && order.allSatisfy { doneSources.contains($0) || $0 == currentSourceID }
     }
     var progress = ArchivistCore.Progress()
     var bytesPerSecond: Double = 0
@@ -430,8 +445,7 @@ final class Runner {
         stopping = false
         stopRequested = false
         progress = .init()
-        eta = nil
-        etaAnchor = nil
+        debugLeft = nil
         started = Date()
         shownFraction = 0
         problems = []
@@ -439,17 +453,20 @@ final class Runner {
         filesPerSecond = 0
         pace = nil
         paceStart = Date()
-        paceKey = "pace:" + (job.destination.map { p in let c = (p as NSString).pathComponents; return c.count > 2 && c[1] == "Volumes" ? c[2] : "/" } ?? "")
-        // This drive's past runs (by its volume UUID), or a tired spinning disk's speeds until it has some.
+        // This drive's past runs and best pace, by its volume UUID (a name is shared and renamed).
         driveKey = job.destination.map { DriveMemories.key(for: $0) } ?? ""
+        paceKey = "pace:" + driveKey
         memory = DriveMemories.load()[driveKey] ?? DriveMemory(name: job.destination.map { DriveMemories.name(for: $0) } ?? "")
+        // One price per file for the whole run (changing it mid-run moved the bar backwards): the
+        // drive's past ratio of seconds per small file to seconds per MB, else 64 KB.
         perFile = memory.secondsPerSmallFile.flatMap { f in memory.secondsPerMB.map { min(max(f / $0 * 1e6, 4_000), 1_000_000) } } ?? 64_000
         phase = (0, 0, 0, 0); phaseTick = nil
-        // A drive with a past gives a time at once: no "Calculating" wait.
-        if !memory.runs.isEmpty && (plannedSmall > 0 || plannedBig > 0) {
-            etaAnchor = (Date(), memory.estimate(smallFiles: plannedSmall, bigMB: Double(plannedBig) / 1e6, defaults: (1.0 / 40, 1.0 / 20)))
-        }
+        // The drive's past speed seeds the first ~30 s, in the same unit of work.
+        let plannedWork = Double(planned.bytes) + Double(planned.files) * perFile
+        let pastSeconds = memory.runs.isEmpty ? 0 : memory.estimate(smallFiles: plannedSmall, bigMB: Double(plannedBig) / 1e6, defaults: (1.0 / 40, 1.0 / 20))
+        seedSpeed = plannedWork > 0 && pastSeconds > 0 ? plannedWork / pastSeconds : nil
         let runs = job.sources.filter { !$0.skip }.compactMap { s in job.target(for: s).map { (s, $0) } }
+        order = runs.map(\.0.id)
         if let d = job.destination, let root = job.pastRoot {   // earlier names (_Past, _Archive) -> _📚archive, once
             for old in Names.legacyPasts where !FileManager.default.fileExists(atPath: root) {
                 let legacy = d + "/" + old
@@ -475,6 +492,7 @@ final class Runner {
             var past: String?
             var problems: [String] = []
             var skipped: [String: [String]] = [:]
+            var inUse = 0
             var stopped = false, failed = false, sourceGone = false
             // The destination drive gone (unplugged, asleep): stop, and say that once, not per file.
             func unplugged() -> Bool { job.destination.map { !FileManager.default.fileExists(atPath: $0) } ?? false }
@@ -499,6 +517,8 @@ final class Runner {
                     self.destination = try? Drive.of(path: FileManager.default.fileExists(atPath: dst) ? dst : (dst as NSString).deletingLastPathComponent)
                     if let s = self.source, let d = self.destination { self.lanes = Lanes.choose(source: s.kind, destination: d.kind) }
                     self.lastSample = (Date(), self.overall.bytes, self.overall.files)
+                    // A new source starts with a look at both trees: no copying to measure yet.
+                    self.bytesPerSecond = 0; self.filesPerSecond = 0; self.pace = nil; self.paceStart = Date()
                 }
                 engine.onProgress = { p in DispatchQueue.main.async { self.tick(p); if p.stage == .copying { Access.shared.answered([src, dst]) } } }
                 do {
@@ -525,8 +545,10 @@ final class Runner {
                     problems += r.problems
                     if r.sourceGone { sourceGone = true; DevLog.write("source disconnected: \(source.name)") }
                     if !r.failed.isEmpty { skipped[source.id.uuidString] = Array(r.failed.prefix(200)) }
+                    inUse += r.inUse.count
                     stopped = r.stopped
                 } catch {
+                    DispatchQueue.main.async { self.doneSources.insert(source.id); self.progress = .init() }   // its plan leaves the totals
                     failed = true
                     problems.append("Folder \(source.name) not copied: \(error)")
                     DevLog.write("source failed: \(source.name): \(error)")
@@ -547,6 +569,7 @@ final class Runner {
             else { parts.append("Nothing copied") }
             if retired > 0 { parts.append("\(retired) earlier versions kept") }
             if !problems.isEmpty && !gone && !sourceGone { parts.append("\(problems.count) not copied") }
+            if inUse > 0 && !gone && !sourceGone { parts.append("\(inUse) in use, copied next time") }
             let summary = parts.joined(separator: ", ")
             DevLog.write(String(format: "backup end: %@ — %@ in %.1f s", job.title, summary, Date().timeIntervalSince(backupStart)))
             if let root = job.pastRoot, !stopped, !self.stopRequested, !gone {
@@ -588,12 +611,6 @@ final class Runner {
     }
     @ObservationIgnored private var stopRequested = false
 
-    // Time left. Every file costs a fixed overhead (create, rename, a head move on a spinning
-    // disk) plus its bytes: seconds ≈ a·files + b·bytes. a and b are fitted over the whole run,
-    // each step weighted by how recent it is (half-life 5 min), so a patch of tiny or huge files
-    // only nudges the estimate. The old "last 30 s, slower rate wins" read 10 GB of mostly tiny
-    // files on a spinning disk as 40 hours.
-    var eta: TimeInterval?
     @ObservationIgnored private var driveKey = ""
     @ObservationIgnored private var memory = DriveMemory(name: "")
     /// Seconds spent in each stretch of this run, for the drive's memory.
@@ -601,22 +618,31 @@ final class Runner {
     @ObservationIgnored private var phaseTick: (date: Date, small: Int, big: Int64)?
     @ObservationIgnored private var lastLog = Date.distantPast
 
-    /// The clock shown: counts down one second per second from the last estimate; a new
-    /// estimate is eased in, never jumped to.
-    private var etaAnchor: (date: Date, seconds: TimeInterval)?
     private var started = Date()
     /// The last backup that ran to its end: when it started and what it could not read, for the source rows.
     var finished: (start: Date, skipped: [String: [String]])?
 
-    func debugAnchor(_ seconds: TimeInterval) { etaAnchor = (Date(), seconds); started = Date().addingTimeInterval(-160) } // snapshots
+    @ObservationIgnored private var debugLeft: TimeInterval?
+    func debugAnchor(_ seconds: TimeInterval) { debugLeft = seconds; started = Date().addingTimeInterval(-160) } // snapshots
+    @ObservationIgnored private var seedSpeed: Double?
 
+    /// Time left = work left ÷ speed, and speed = work done ÷ time since Start (the elapsed clock
+    /// the window shows), with the drive's past speed counted as 30 s of it until this run has
+    /// its own. So % done = elapsed ÷ (elapsed + left), and the clock needs no easing: an average
+    /// over the whole run does not jump. nil while there is nothing to measure yet.
     func remaining(at now: Date) -> TimeInterval? {
-        guard let a = etaAnchor else { return nil }
-        return max(0, a.seconds - now.timeIntervalSince(a.date))
+        if let debugLeft { return debugLeft }
+        let w = workDoneAndTotal
+        guard w.total > 0 else { return nil }
+        let e = now.timeIntervalSince(started), prior = seedSpeed == nil ? 0.0 : 30.0
+        guard seedSpeed != nil || (e >= 8 && w.done > 0) else { return nil }
+        let speed = (w.done + (seedSpeed ?? 0) * prior) / (e + prior)
+        return speed > 0 ? max(0, w.total - w.done) / speed : nil
     }
 
     /// The bar's fraction: never moves backwards when the estimate grows; it waits instead.
     @ObservationIgnored private var shownFraction = 0.0
+    /// The one % shown: the bottom bar, the tab ring and the dev state all read this.
     func steadyFraction(at now: Date) -> Double {
         if finishing { shownFraction = 1; return 1 }
         let f = max(shownFraction, fraction(at: now))
@@ -638,24 +664,12 @@ final class Runner {
     }
     var elapsed: TimeInterval { Date().timeIntervalSince(started) }
 
-    func etaWords(at now: Date) -> String {
-        guard progress.stage == .copying else { return "Looking for changes…" }
-        guard let left = remaining(at: now) else { return "Working out the time left…" }
-        let s = Int(left.rounded())
-        if s < 60 { return "\(max(s, 1)) s left" }
-        if s < 3600 { return String(format: "%d:%02d left", s / 60, s % 60) }
-        return String(format: "%d h %02d min left", s / 3600, (s % 3600) / 60)
-    }
-
     /// One measure of work everywhere (Helios, 2026-11-28: the bar, the % and the time left
     /// must mean the same thing): bytes, plus `perFile` bytes for each file, the cost a file
-    /// carries beyond its bytes (100,000 tiny files take longer than their bytes say).
-    /// Speed = work done ÷ time spent copying; time left = work left ÷ speed; % = work done ÷
-    /// all work, which is elapsed ÷ (elapsed + left) at that speed; each bar chunk = its folder's
-    /// work done. perFile comes from this run once it has timed both kinds, else the drive's
-    /// past, else 64 KB (measured over SMB on WiFi: 115 small files/s against 8 MB/s).
-    @ObservationIgnored private var perFile: Double = 64_000
-    private func work(files: Int, bytes: Int64) -> Double { Double(bytes) + Double(files) * perFile }
+    /// carries beyond its bytes (100,000 tiny files take longer than their bytes say). The bar's
+    /// chunk widths, its fills, the %, the time left and "This backup needs" all derive from it.
+    @ObservationIgnored private(set) var perFile: Double = 64_000
+    func work(files: Int, bytes: Int64) -> Double { Double(bytes) + Double(files) * perFile }
     var workDoneAndTotal: (done: Double, total: Double) {
         let o = overall
         return (work(files: o.files, bytes: o.bytes), work(files: o.filesTotal, bytes: o.bytesTotal))
@@ -667,42 +681,20 @@ final class Runner {
         return total > 0 ? min(1, work(files: p.filesDone, bytes: p.bytesDone + p.inFlight) / total) : 0
     }
 
-    private func updateETA(_ p0: ArchivistCore.Progress) {
-        let now = Date()
-        // This run's own price of a file, once it has timed enough of both kinds.
-        let small = doneSmall + progress.smallDone
-        let bigMB = Double(doneBig + progress.bigBytesDone) / 1e6
-        if small >= 200, bigMB >= 100, phase.small >= 20, phase.big >= 20 {
-            perFile = min(max((phase.small / Double(small)) / (phase.big / bigMB) * 1e6, 4_000), 1_000_000)
-        }
-        let copying = phase.small + phase.big
-        let w = workDoneAndTotal
-        guard copying >= 8, w.done > 0 else { return }
-        let raw = max(0, w.total - w.done) / (w.done / copying)
-        eta = eta.map { raw < $0 * 0.5 ? raw : $0 * 0.8 + raw * 0.2 } ?? raw     // calm: no jumping minute to minute
-        // The shown clock never ticks up: a shorter estimate eases in; a slightly longer one holds
-        // the clock still; one over 25% longer jumps once (crawling up second by second felt broken).
-        let shown = remaining(at: now) ?? eta!
-        if eta! < shown * 0.5 { etaAnchor = (now, eta!) }   // far too long before: drop to it at once
-        else if eta! < shown { etaAnchor = (now, shown + (eta! - shown) * 0.25) }
-        else if eta! > shown * 1.25 { etaAnchor = (now, eta!) }
-        else { etaAnchor = (now, shown) }
-    }
-
     private func tick(_ p: ArchivistCore.Progress) {
         progress = p
         // Which stretch this moment belongs to: looking, small files, big files, or finishing.
         let now = Date(), small = doneSmall + p.smallDone, big = doneBig + p.bigBytesDone + p.inFlight
         if let t = phaseTick {
             let dt = now.timeIntervalSince(t.date)
-            if p.stage == .looking { phase.looking += dt }
-            else if finishing { phase.finishing += dt }
+            // A gap with no ticks is a source looking at its trees (the engine sends none then).
+            if p.stage == .looking || dt > 3 { phase.looking += dt }
+            else if p.stage == .finishing { phase.finishing += dt }
             else if small > t.small && big == t.big { phase.small += dt }
             else if big > t.big && small == t.small { phase.big += dt }
             else { phase.small += dt / 2; phase.big += dt / 2 }
         }
         phaseTick = (now, small, big)
-        if p.stage == .copying { updateETA(p) }
         if Date().timeIntervalSince(lastLog) >= 5 {
             lastLog = Date()
             let o = overall

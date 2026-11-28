@@ -805,4 +805,34 @@ final class EngineTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(t), 0.4, "it waited while paused")
         XCTAssertEqual(entries.filter { $0.kind == .file }.count, 50, "and kept going to the end, nothing lost")
     }
+
+    /// The counts close when every file is dealt with, failed ones and hard links included, so
+    /// the window reaches 100% and "Finishing…" (a failed file used to hold it at 98% for good).
+    func testTheCountsCloseAtFinishingWithFailuresAndHardLinks() throws {
+        write("a.txt", String(repeating: "a", count: 1000))
+        write("shut.txt", "b")
+        chmod(src + "/shut.txt", 0)
+        defer { chmod(src + "/shut.txt", 0o644) }
+        link(src + "/a.txt", src + "/a-link.txt")
+        var o = Options(); o.allowClone = false
+        let engine = Engine(source: src, destination: dst, options: o)
+        let seen = NSLock(); var last = ArchivistCore.Progress(); var stages: [ArchivistCore.Progress.Stage] = []
+        engine.onProgress = { p in seen.lock(); last = p; if stages.last != p.stage { stages.append(p.stage) }; seen.unlock() }
+        let r = try engine.run()
+        XCTAssertEqual(r.failed, ["shut.txt"])
+        XCTAssertEqual(stages.last, .finishing)
+        XCTAssertEqual(last.filesDone, last.filesTotal)
+        XCTAssertEqual(last.bytesDone, last.bytesTotal)
+    }
+
+    func testAHardLinkCountsItsBytesWhenLinked() throws {
+        write("big.bin", String(repeating: "x", count: 5000))
+        link(src + "/big.bin", src + "/big-2.bin")
+        var o = Options(); o.allowClone = false
+        let engine = Engine(source: src, destination: dst, options: o)
+        let seen = NSLock(); var maxBefore: Int64 = 0
+        engine.onProgress = { p in seen.lock(); if p.stage == .copying { maxBefore = max(maxBefore, p.bytesDone) }; seen.unlock() }
+        _ = try engine.run()
+        XCTAssertEqual(maxBefore, 10_000, "both names' bytes counted before finishing")
+    }
 }

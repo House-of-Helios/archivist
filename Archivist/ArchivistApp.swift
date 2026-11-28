@@ -12,7 +12,6 @@ struct ArchivistApp: App {
         #if DEBUG
         if let dir = Snapshot.requestedDirectory { Snapshot.render(to: dir); exit(0) }
         #endif
-        if Scheduler.requested { Scheduler.runDue(); exit(0) }   // launched by macOS: no window
         // After the window is the one running: the scheduled helper (every 5 min) must never
         // remove an update the window has staged, or the old copy mid-swap.
         _ = AppSwap.clearLeftovers(for: Bundle.main.bundleURL)
@@ -134,7 +133,7 @@ struct TitleStrip: View {
             Badge(icon: job.icon, hex: job.color, size: 26)
                 .overlay {   // a running backup: a ring round its picture fills as it copies
                     if running, let r = store.runners[job.id] {
-                        Circle().trim(from: 0, to: max(0.03, r.fraction(at: .now)))
+                        Circle().trim(from: 0, to: max(0.03, r.steadyFraction(at: .now)))   // the same % as the bottom bar
                             .stroke(Palette.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                             .rotationEffect(.degrees(-90)).padding(1)   // hugs the picture
                     }
