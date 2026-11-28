@@ -57,6 +57,11 @@ public struct Options: Sendable {
     /// Small files written with Archivist's own few calls instead of copyfile. nil: on for a
     /// network destination, where each call is a trip to the server (tests force it on).
     public var trimmedWrites: Bool?
+    /// The source as the window just listed it (minutes old, same rules): the run starts copying
+    /// at once instead of listing a big tree again (minutes over WiFi). The caller only passes it
+    /// when nothing gets deleted at the destination (keepDeleted), so a stale list can at worst
+    /// archive a file that appeared since, never remove one.
+    public var sourceListing: (entries: [Entry], unreadable: [String])?
     /// Earlier versions. keepDeleted off: a file gone from the source is removed from the backup
     /// (a mirror). keepChanged off: a changed file is replaced in place.
     public var keepDeleted = true
@@ -74,6 +79,7 @@ public struct Progress: Sendable {
     public enum Stage: Sendable { case looking, copying, finishing }
     public var stage: Stage = .looking
     public var filesDone = 0, filesTotal = 0
+    public var looked = 0                 // files found so far while the source is listed (stage .looking)
     public var bytesDone: Int64 = 0, bytesTotal: Int64 = 0
     /// The two kinds of work, apart: small files cost time per file, big files time per byte.
     public var smallDone = 0, smallTotal = 0
@@ -216,9 +222,20 @@ public final class Engine {
         dstScanner.excluded = options.excluded   // an Exclude row keeps its old backup as it is, never archived
 
         srcScanner.shouldStop = { [unowned self] in self.isStopped }
+        srcScanner.onCount = { [unowned self] n in   // a live count while a big tree is listed
+            self.lock.lock(); self.progress.looked = n; let p = self.progress; self.lock.unlock()
+            self.onProgress?(p)
+        }
         dstScanner.shouldStop = srcScanner.shouldStop
-        var (srcEntries, srcProblems) = try srcScanner.scan(source)
-        sourceACLsScanned = srcScanner.askedACL
+        var srcEntries: [Entry], srcProblems: [String], srcUnreadable: [String]
+        if let given = options.sourceListing {
+            srcEntries = given.entries; srcProblems = []; srcUnreadable = given.unreadable
+            sourceACLsScanned = false   // looked up per copied file, whatever the listing asked
+        } else {
+            (srcEntries, srcProblems) = try srcScanner.scan(source)
+            srcUnreadable = srcScanner.unreadable
+            sourceACLsScanned = srcScanner.askedACL
+        }
         // An old archive folder at the destination stays untouched, unless the source has a
         // folder of that name: then it is that folder's copy, and only the dated versions inside
         // it are Archivist's own (left alone, never "gone from the source").
@@ -275,7 +292,7 @@ public final class Engine {
             if !clash.isEmpty { srcEntries.removeAll { e in clash.contains { e.path == $0 || e.path.hasPrefix($0 + "/") } } }
         }
         var changes = Compare.changes(source: srcEntries, destination: dstEntries,
-                                      mtimeWindow: src.mtimeWindow(with: dst), unreadable: srcScanner.unreadable)
+                                      mtimeWindow: src.mtimeWindow(with: dst), unreadable: srcUnreadable)
         // A destination folder that could not be read is left alone too: nothing copied into it,
         // nothing moved out of it.
         if !dstScanner.unreadable.isEmpty {
@@ -452,12 +469,15 @@ public final class Engine {
 
     private var sourceACLsScanned = true
 
-    /// This Mac's name for the run lock, as the system holds it. Never ProcessInfo.hostName: it
-    /// looks the name up on the local network (Bonjour), and that raised macOS's "find devices on
-    /// your local network" question at every Start of every new build (Helios, 2026-11-28).
+    /// Which install of Archivist holds a run lock: a random id made once and kept in this Mac's
+    /// preferences. No name of the Mac, nothing personal, no network (ProcessInfo.hostName asked
+    /// macOS for local-network access; a Mac's name has no place in a backup's files).
     static let machineName: String = {
-        var buf = [CChar](repeating: 0, count: 256)
-        return gethostname(&buf, buf.count) == 0 ? String(cString: buf) : "this Mac"
+        let key = "archivist.installID", d = UserDefaults.standard
+        if let id = d.string(forKey: key) { return id }
+        let id = UUID().uuidString
+        d.set(id, forKey: key)
+        return id
     }()
     static let fat: Set = ["exfat", "msdos"]   // no xattrs: AppleDouble `._` twins stand in
     private var trimmed = false
@@ -1027,7 +1047,7 @@ public final class Engine {
             if lines.count > 1, lines[1] != Engine.machineName {
                 var lst = stat()
                 let age = lstat(path, &lst) == 0 ? Date().timeIntervalSince1970 - Double(lst.st_mtimespec.tv_sec) : 0
-                if age < 12 * 3600 { throw ArchivistError.refused("Archivist on \(lines[1]) is copying to this destination.") }
+                if age < 12 * 3600 { throw ArchivistError.refused("Archivist on another Mac is copying to this destination.") }
             } else if let pid = lines.first.flatMap({ Int32($0) }),
                pid == getpid() ? ours : (kill(pid, 0) == 0 || errno == EPERM) {
                 throw ArchivistError.refused("Another Archivist run (pid \(pid)) is copying to this destination.")
@@ -1071,7 +1091,7 @@ public final class Engine {
 }
 
 /// What a run would do, without doing it: for the window's source rows.
-public struct Survey: Sendable {
+public struct Survey: Sendable, Codable {
     public init() {}
     public var files = 0
     public var bytes: Int64 = 0            // everything in the source (after leaving out)
@@ -1118,7 +1138,8 @@ public struct Survey: Sendable {
     /// One walk of the source serves both: `onSize` gets the size as soon as the source is
     /// walked, before the (possibly slow) destination walk; `onCount` the files found so far.
     public static func of(source: String, destination: String, excluded: Set<String> = [], patterns: [String] = [], stop: (() -> Bool)? = nil, pause: (() -> Bool)? = nil,
-                          onSize: ((Survey) -> Void)? = nil, onCount: ((Int) -> Void)? = nil) throws -> Survey {
+                          onSize: ((Survey) -> Void)? = nil, onCount: ((Int) -> Void)? = nil,
+                          onListing: (([Entry], [String]) -> Void)? = nil) throws -> Survey {
         var s = Survey()
         var src = Survey.sourceScanner(source, excluded: excluded)
         src.patterns = patterns + Options.alwaysLeftOut
@@ -1129,6 +1150,7 @@ public struct Survey: Sendable {
         if stop?() == true { throw CancellationError() }
         for e in entries where e.kind == .file { s.files += 1; s.bytes += e.size }
         if let onSize { var size = s; size.compared = false; onSize(size) }
+        onListing?(entries, src.unreadable)
         s.destinationExists = FileManager.default.fileExists(atPath: destination)
         guard s.destinationExists else {
             let files = entries.filter { $0.kind == .file || $0.kind == .symlink }, bigFile = Options().bigFile   // what Compare copies

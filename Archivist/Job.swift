@@ -198,6 +198,21 @@ final class JobStore {
     var anyRunning: Bool { runners.values.contains { $0.running } }
     /// What each source holds and how it compares, kept across tab switches.
     var surveys: [Source.ID: Survey] = [:]
+    @ObservationIgnored private var surveysFile = URL(fileURLWithPath: "/dev/null")
+    /// The counts on disk, written when a walk finishes (small: a few numbers per source, and up
+    /// to 2,000 pending paths).
+    func saveSurveys() {
+        guard surveysFile.path != "/dev/null" else { return }
+        let ids = Set(jobs.flatMap { $0.sources.map(\.id) })
+        let out = Dictionary(uniqueKeysWithValues: surveys.filter { ids.contains($0.key) && $0.value.compared }.map { ($0.key.uuidString, $0.value) })
+        if let data = try? JSONEncoder().encode(out) { try? data.write(to: surveysFile, options: .atomic) }
+    }
+    /// The window's last listing of each source, for a Start soon after to copy from at once
+    /// (the run listed the tree again: minutes before copying began, over WiFi).
+    @ObservationIgnored var listings: [Source.ID: (at: Date, rules: String, entries: [Entry], unreadable: [String])] = [:]
+    static func rules(_ job: Job, _ s: Source) -> String {
+        s.readPath + "|" + job.excluded(in: s).sorted().joined(separator: ",") + "|" + s.namesLeftOut.joined(separator: ",")
+    }
     /// Each path's drive and each destination's room, kept across tab switches.
     var drives: [String: Drive] = [:]
     var spaces: [String: (free: Int64, total: Int64)] = [:]
@@ -294,6 +309,11 @@ final class JobStore {
         // done and current ones really hold, so a source bigger than its survey moves nothing back.
         runner(for: id).plan = Dictionary(uniqueKeysWithValues: job.sources.filter { !$0.skip }.compactMap { s in
             surveys[s.id].flatMap { $0.compared ? (s.id, (files: $0.toCopy, bytes: $0.bytesToCopy)) : nil } })
+        // A listing at most 10 minutes old with the same rules, and only when nothing is deleted at
+        // the destination: a stale list can then only archive a file that appeared since.
+        runner(for: id).listings = job.keepDeleted ? job.sources.reduce(into: [:]) { out, s in
+            if let l = listings[s.id], Date().timeIntervalSince(l.at) < 600, l.rules == JobStore.rules(job, s) { out[s.id] = (l.entries, l.unreadable) }
+        } : [:]
         runner(for: id).start(ordered, planned: planned) { [weak self] summary, state, past, total in
             guard let self else { return }
             defer {   // the next backup waiting for this drive; counting resumes when none runs
@@ -357,6 +377,12 @@ final class JobStore {
         #endif
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         file = dir.appendingPathComponent("jobs.json")
+        surveysFile = dir.appendingPathComponent("surveys.json")
+        // The last counts, at once: a reopened app shows what it knew and rechecks quietly, never
+        // counting a big tree from zero before anything shows (Helios, 2026-11-28).
+        if let data = try? Data(contentsOf: surveysFile), let saved = try? JSONDecoder().decode([String: Survey].self, from: data) {
+            for (k, v) in saved { if let id = UUID(uuidString: k) { surveys[id] = v } }
+        }
         jobs = Self.read(file) ?? []
         // Same folder, same look; same destination, same animal (unless picked by hand). Set once
         // and saved, so nothing changes from one launch to the next.
@@ -470,6 +496,7 @@ final class Runner {
     @ObservationIgnored var prune: (root: String, stamp: String)?   // the store tidies earlier versions after the run
     @ObservationIgnored var allFailed = false
     @ObservationIgnored var sourceProblems: [String: [String]] = [:]   // per source id, for each folder's ⓘ
+    @ObservationIgnored var listings: [Source.ID: (entries: [Entry], unreadable: [String])] = [:]
     var doneSources: Set<Source.ID> = []
     var plannedFiles = 0
     var plannedSmall = 0
@@ -586,6 +613,7 @@ final class Runner {
                 opts.pastRoot = job.pastRoot
                 opts.pastSubfolder = job.folderName(for: source)
                 opts.stamp = stamp
+                if let l = listings[source.id] { opts.sourceListing = l; DevLog.write("source \(source.name): the window's listing, \(l.entries.count) entries") }
                 DispatchQueue.main.async { self.currentSource = source.name; self.currentSourceID = source.id }
                 let engine = Engine(source: src, destination: dst, options: opts)
                 // Looked up here, off the main thread (diskutil for a local drive froze the window).

@@ -929,4 +929,18 @@ final class EngineTests: XCTestCase {
         XCTAssertGreaterThan(r2.copied, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: state + "/dirty-since"))
     }
+
+    /// A run given the window's listing copies exactly what a run that lists for itself would.
+    func testARunFromTheWindowsListingCopiesTheSame() throws {
+        buildFixture()
+        var listing: ([Entry], [String])?
+        _ = try Survey.of(source: src, destination: dst, onListing: { listing = ($0, $1) })
+        var o = Options(); o.allowClone = false
+        o.sourceListing = try XCTUnwrap(listing)
+        let r = try backup(o)
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(allPaths(src), allPaths(dst))
+        for rel in allPaths(src) { assertSame(rel) }
+        XCTAssertEqual(try backup().copied, 0, "and a run that lists for itself finds nothing left")
+    }
 }

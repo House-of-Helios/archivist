@@ -188,7 +188,10 @@ struct JobView: View {
                 let full = await JobView.walk({ stop in
                     try Survey.of(source: s.readPath, destination: target, excluded: j.excluded(in: s), patterns: s.namesLeftOut, stop: stop, pause: pause,
                                   onSize: { size in DispatchQueue.main.async { if store.surveys[s.id]?.compared != true { store.surveys[s.id] = size } } },
-                                  onCount: { n in DispatchQueue.main.async { store.counted[s.id] = n } })
+                                  onCount: { n in DispatchQueue.main.async { store.counted[s.id] = n } },
+                                  onListing: { entries, unreadable in
+                                      let rules = JobStore.rules(j, s)
+                                      DispatchQueue.main.async { store.listings[s.id] = (Date(), rules, entries, unreadable) } })
                 })
                 store.counted[s.id] = nil
                 if let full {
@@ -198,7 +201,7 @@ struct JobView: View {
             }
             if Task.isCancelled { return }
         }
-        if !Task.isCancelled { store.walkedKey[id] = refreshKey }
+        if !Task.isCancelled { store.walkedKey[id] = refreshKey; store.saveSurveys() }
     }
 
     /// What this backup still has to copy, one number for the header, the space bar and its warning:
@@ -825,7 +828,9 @@ struct BottomBar: View {
                         let done = r.finishing || pct >= 100
                         HStack(spacing: 0) {
                             Text(done || estimating ? "" : "~\(Runner.clock(left ?? 0)) left  //  ").frame(maxWidth: .infinity, alignment: .trailing)
-                            Text(Access.shared.anyWaiting(view.permissionPaths) ? "Waiting for your OK" : done ? "Finishing…" : estimating ? "Calculating…" : "\(pct)% done").fontWeight(.semibold).fixedSize()
+                            Text(Access.shared.anyWaiting(view.permissionPaths) ? "Waiting for your OK" : done ? "Finishing…"
+                                 : estimating ? (r.progress.stage == .looking && r.progress.looked > 0 ? "Looking at \(r.progress.looked.formatted()) files…" : "Calculating…")
+                                 : "\(pct)% done").fontWeight(.semibold).fixedSize()
                             Text("  //  \(Runner.clock(r.elapsed)) elapsed").frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .font(Typeface.number(12.5)).foregroundStyle(Palette.ink)
