@@ -451,6 +451,14 @@ public final class Engine {
 
 
     private var sourceACLsScanned = true
+
+    /// This Mac's name for the run lock, as the system holds it. Never ProcessInfo.hostName: it
+    /// looks the name up on the local network (Bonjour), and that raised macOS's "find devices on
+    /// your local network" question at every Start of every new build (Helios, 2026-11-28).
+    static let machineName: String = {
+        var buf = [CChar](repeating: 0, count: 256)
+        return gethostname(&buf, buf.count) == 0 ? String(cString: buf) : "this Mac"
+    }()
     static let fat: Set = ["exfat", "msdos"]   // no xattrs: AppleDouble `._` twins stand in
     private var trimmed = false
     private var sourceGone = false
@@ -987,7 +995,7 @@ public final class Engine {
             let temp = path + "." + UUID().uuidString.prefix(8)
             let tfd = open(temp, O_CREAT | O_EXCL | O_RDWR, 0o644)
             if tfd >= 0 {
-                let body = "\(getpid())\n\(ProcessInfo.processInfo.hostName)\n"
+                let body = "\(getpid())\n\(Engine.machineName)\n"
                 _ = body.withCString { write(tfd, $0, strlen($0)) }
                 close(tfd)
             }
@@ -999,7 +1007,7 @@ public final class Engine {
             if !linked && tfd >= 0 && linkErr != EEXIST {
                 fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0o644)
                 if fd >= 0 {
-                    let body = "\(getpid())\n\(ProcessInfo.processInfo.hostName)\n"
+                    let body = "\(getpid())\n\(Engine.machineName)\n"
                     _ = body.withCString { write(fd, $0, strlen($0)) }
                     linked = true
                 }
@@ -1016,7 +1024,7 @@ public final class Engine {
             let lines = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
             // Another Mac's run (a shared destination): its pid means nothing here. Refused unless
             // the lock is half a day old (that Mac's run died).
-            if lines.count > 1, lines[1] != ProcessInfo.processInfo.hostName {
+            if lines.count > 1, lines[1] != Engine.machineName {
                 var lst = stat()
                 let age = lstat(path, &lst) == 0 ? Date().timeIntervalSince1970 - Double(lst.st_mtimespec.tv_sec) : 0
                 if age < 12 * 3600 { throw ArchivistError.refused("Archivist on \(lines[1]) is copying to this destination.") }

@@ -197,7 +197,7 @@ enum DevControl {
             return d
         }
         let out = DevLog.file.deletingLastPathComponent().appendingPathComponent("state.json")
-        if let data = try? JSONSerialization.data(withJSONObject: ["jobs": jobs, "at": ISO8601DateFormatter().string(from: Date())],
+        if let data = try? JSONSerialization.data(withJSONObject: ["jobs": jobs, "selected": store.jobs.first { $0.id == store.selectedJob }?.title ?? "", "at": ISO8601DateFormatter().string(from: Date())],
                                                   options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: out) }
     }
 }

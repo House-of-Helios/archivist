@@ -36,6 +36,10 @@ struct RootView: View {
     @Environment(JobStore.self) private var store
     @State private var selection: Job.ID?
     @AppStorage("lastTab") private var lastTab = ""   // the tab open at quit opens again
+    /// The tab to open: the one open at quit if it still exists, else the first. Every path that
+    /// picks a tab goes through here (the placeholder picked the first tab at launch, before the
+    /// saved one was read, and that pick was saved over it).
+    private var openingTab: Job.ID? { store.jobs.first { $0.id.uuidString == lastTab }?.id ?? store.jobs.first?.id }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -44,7 +48,7 @@ struct RootView: View {
                 JobView(jobID: id).id(id)
             } else {
                 Color.clear
-                    .onAppear { selection = store.jobs.first?.id }   // a deleted tab: the first one left opens
+                    .onAppear { selection = openingTab }   // nothing open yet (launch) or a deleted tab
             }
         }
         .background(Palette.ground.ignoresSafeArea())   // paper to every edge: no strip at the smallest size
@@ -54,13 +58,13 @@ struct RootView: View {
         }
         .onChange(of: store.jobs.map(\.id)) { _, ids in
             if let id = selection, ids.contains(id) { return }
-            selection = ids.first ?? store.add().id   // never a blank window: the first tab left, or a new one
+            selection = openingTab ?? store.add().id   // never a blank window: the last tab, the first left, or a new one
         }
         .ignoresSafeArea(.container, edges: .top)   // the strip makes room for the traffic lights itself; a changing inset jumped the layout
         .tint(Palette.accent)
         .onAppear {
             if store.jobs.isEmpty { store.add() }
-            selection = selection ?? store.jobs.first { $0.id.uuidString == lastTab }?.id ?? store.jobs.first?.id
+            selection = selection ?? openingTab
             DevLog.write("app open: \(store.jobs.count) backups")
             for w in NSApp.windows where w.contentView != nil {
                 w.backgroundColor = NSColor(Palette.ground)   // the window's own fill, under everything

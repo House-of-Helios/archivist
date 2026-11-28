@@ -916,7 +916,7 @@ final class EngineTests: XCTestCase {
         // A run that died: its lock is left, naming a pid that is gone.
         let state = dst + "/" + Names.state
         try FileManager.default.createDirectory(atPath: state, withIntermediateDirectories: true)
-        try "99999\n\(ProcessInfo.processInfo.hostName)\n".write(toFile: state + "/run.lock", atomically: true, encoding: .utf8)
+        try "99999\n\(Engine.machineName)\n".write(toFile: state + "/run.lock", atomically: true, encoding: .utf8)
         // The next run is stopped as soon as copying begins.
         var o = Options(); o.lanes = Lanes(small: 1, big: 1, together: false, diskOrder: false); o.allowClone = false
         let stopped = Engine(source: src, destination: dst, options: o)
