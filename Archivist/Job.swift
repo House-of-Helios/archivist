@@ -330,6 +330,7 @@ final class JobStore {
         // done and current ones really hold, so a source bigger than its survey moves nothing back.
         runner(for: id).plan = Dictionary(uniqueKeysWithValues: job.sources.filter { !$0.skip }.compactMap { s in
             surveys[s.id].flatMap { $0.compared ? (s.id, (files: $0.toCopy, bytes: $0.bytesToCopy)) : nil } })
+        runner(for: id).looks = Dictionary(uniqueKeysWithValues: job.sources.filter { !$0.skip }.compactMap { s in surveys[s.id].map { (s.id, $0.files) } })
         // A listing at most 10 minutes old with the same rules, and only when nothing is deleted at
         // the destination: a stale list can then only archive a file that appeared since.
         runner(for: id).listings = job.keepDeleted ? job.sources.reduce(into: [:]) { out, s in
@@ -562,6 +563,9 @@ final class Runner {
     var plannedBytes: Int64 = 0
     var doneBytes: Int64 = 0
     @ObservationIgnored var plan: [Source.ID: (files: Int, bytes: Int64)] = [:]
+    /// Every file in each source: a backup compares each one, copied or not (a run with nothing
+    /// to copy sat at 0% for two minutes while it compared 109,000 files over WiFi).
+    @ObservationIgnored var looks: [Source.ID: Int] = [:]
     @ObservationIgnored private var order: [Source.ID] = []
     /// Across every source: (files, bytes) done and in total. The total is what the finished
     /// sources really held, plus the current one (its plan until it has looked), plus the plans
@@ -618,10 +622,12 @@ final class Runner {
         // One price per file for the whole run (changing it mid-run moved the bar backwards): the
         // drive's past ratio of seconds per small file to seconds per MB, else 64 KB.
         perFile = memory.secondsPerSmallFile.flatMap { f in memory.secondsPerMB.map { min(max(f / $0 * 1e6, 4_000), 1_000_000) } } ?? 64_000
+        perLook = perFile * min(max(memory.lookingPerFile.flatMap { l in memory.secondsPerSmallFile.map { l / $0 } } ?? DriveMemory.lookShare, 0.02), 5)
+        let lookTotal = job.sources.filter { !$0.skip }.reduce(0) { $0 + (looks[$1.id] ?? 0) }
         phase = (0, 0, 0, 0); phaseTick = nil
         // The drive's past speed seeds the first ~30 s, in the same unit of work.
-        let plannedWork = Double(planned.bytes) + Double(planned.files) * perFile
-        let pastSeconds = memory.runs.isEmpty ? 0 : memory.estimate(smallFiles: plannedSmall, bigMB: Double(plannedBig) / 1e6, defaults: (1.0 / 40, 1.0 / 20))
+        let plannedWork = Double(planned.bytes) + Double(planned.files) * perFile + Double(lookTotal) * perLook
+        let pastSeconds = memory.runs.isEmpty ? 0 : memory.estimate(smallFiles: plannedSmall, bigMB: Double(plannedBig) / 1e6, lookedFiles: lookTotal, defaults: (1.0 / 40, 1.0 / 20))
         seedSpeed = plannedWork > 0 && pastSeconds > 0 ? plannedWork / pastSeconds : nil
         let runs = job.sources.filter { !$0.skip }.compactMap { s in job.target(for: s).map { (s, $0) } }
         order = runs.map(\.0.id)
@@ -645,7 +651,7 @@ final class Runner {
                     if FileManager.default.fileExists(atPath: legacy) { try? FileManager.default.moveItem(atPath: legacy, toPath: root) }
                 }
             }
-            var copied = 0, unchanged = 0, retired = 0
+            var copied = 0, unchanged = 0, retired = 0, lookedFiles = 0
             var bytes: Int64 = 0, total: Int64 = 0
             var past: String?
             var problems: [String] = []
@@ -705,6 +711,7 @@ final class Runner {
                     }
                     copied += r.copied; unchanged += r.unchanged; retired += r.retired; bytes += r.bytes
                     total += r.sourceBytes   // counted by the run itself (a second scan per source cost ~0.5 s)
+                    lookedFiles += r.sourceFiles
                     past = job.pastRoot ?? past
                     problems += r.problems
                     if r.sourceGone { sourceGone = true; DevLog.write("source disconnected: \(source.name)") }
@@ -751,10 +758,11 @@ final class Runner {
                 // What this drive did, for the next estimate: only a backup that ran to its end.
                 if !(stopped || self.stopRequested || gone || failed), !self.driveKey.isEmpty {
                     self.memory.add(.init(smallFiles: self.doneSmall, bigMB: Double(self.doneBig) / 1e6,
-                                          looking: self.phase.looking, small: self.phase.small, big: self.phase.big, finishing: self.phase.finishing))
+                                          looking: self.phase.looking, small: self.phase.small, big: self.phase.big, finishing: self.phase.finishing,
+                                          lookedFiles: lookedFiles))
                     DriveMemories.save(self.memory, for: self.driveKey)
-                    DevLog.write(String(format: "drive memory %@: looking %.0f s, small %.0f s (%d files), big %.0f s (%.0f MB), finishing %.0f s",
-                                        self.memory.name, self.phase.looking, self.phase.small, self.doneSmall, self.phase.big,
+                    DevLog.write(String(format: "drive memory %@: looking %.0f s (%d files), small %.0f s (%d files), big %.0f s (%.0f MB), finishing %.0f s",
+                                        self.memory.name, self.phase.looking, lookedFiles, self.phase.small, self.doneSmall, self.phase.big,
                                         Double(self.doneBig) / 1e6, self.phase.finishing))
                 }
                 ProcessInfo.processInfo.endActivity(awake)
@@ -843,16 +851,34 @@ final class Runner {
     /// carries beyond its bytes (100,000 tiny files take longer than their bytes say). The bar's
     /// chunk widths, its fills, the %, the time left and "This backup needs" all derive from it.
     @ObservationIgnored private(set) var perFile: Double = 64_000
+    /// The cost of comparing one file, in the same unit: the drive's past looking against its
+    /// small-file copying, else DriveMemory.lookShare of a small file.
+    @ObservationIgnored private(set) var perLook: Double = 64_000 * DriveMemory.lookShare
     func work(files: Int, bytes: Int64) -> Double { Double(bytes) + Double(files) * perFile }
-    var workDoneAndTotal: (done: Double, total: Double) {
-        let o = overall
-        return (work(files: o.files, bytes: o.bytes), work(files: o.filesTotal, bytes: o.bytesTotal))
+    /// Files compared so far and in all, across every source.
+    var lookDoneAndTotal: (done: Int, total: Int) {
+        var done = 0, total = 0
+        for id in order {
+            let n = looks[id] ?? 0
+            total += n
+            if doneSources.contains(id) { done += n }
+            else if id == currentSourceID { done += progress.stage == .looking ? min(progress.looked, n) : n }
+        }
+        return (done, total)
     }
-    /// The folder copying now: its share done, by the same measure.
+    var workDoneAndTotal: (done: Double, total: Double) {
+        let o = overall, l = lookDoneAndTotal
+        return (work(files: o.files, bytes: o.bytes) + Double(l.done) * perLook,
+                work(files: o.filesTotal, bytes: o.bytesTotal) + Double(l.total) * perLook)
+    }
+    /// The folder copying now: its share done, by the same measure (its comparing included).
     var sourceFraction: Double {
-        let p = progress
-        let total = work(files: p.filesTotal, bytes: p.bytesTotal)
-        return total > 0 ? min(1, work(files: p.filesDone, bytes: p.bytesDone + p.inFlight) / total) : 0
+        let p = progress, id = currentSourceID
+        let look = Double(id.flatMap { looks[$0] } ?? 0) * perLook
+        let lookDone = p.stage == .looking ? min(Double(p.looked) * perLook, look) : look
+        let copy = p.stage == .looking ? id.flatMap { plan[$0] }.map { work(files: $0.files, bytes: $0.bytes) } ?? 0 : work(files: p.filesTotal, bytes: p.bytesTotal)
+        let total = look + copy
+        return total > 0 ? min(1, (lookDone + work(files: p.filesDone, bytes: p.bytesDone + p.inFlight)) / total) : 0
     }
 
     private func tick(_ p: ArchivistCore.Progress) {

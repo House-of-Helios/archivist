@@ -5,11 +5,21 @@ final class DriveMemoryTests: XCTestCase {
     /// Helios's 41-minute run, as a record: the next estimate for the same work comes out at its length.
     func testARememberedRunPredictsTheSameRun() {
         var m = DriveMemory(name: "Deep Time")
-        let run = DriveMemory.Run(smallFiles: 99_344, bigMB: 4_400, looking: 60, small: 99_344.0 / 41, big: 4_400.0 / 6, finishing: 70)
+        let run = DriveMemory.Run(smallFiles: 99_344, bigMB: 4_400, looking: 60, small: 99_344.0 / 41, big: 4_400.0 / 6, finishing: 70, lookedFiles: 100_000)
         m.add(run)
         let total = run.looking + run.small + run.big + run.finishing
-        let guess = m.estimate(smallFiles: 99_344, bigMB: 4_400, defaults: (1.0 / 40, 1.0 / 20))
+        let guess = m.estimate(smallFiles: 99_344, bigMB: 4_400, lookedFiles: 100_000, defaults: (1.0 / 40, 1.0 / 20))
         XCTAssertEqual(guess, total, accuracy: total * 0.02)
+    }
+
+    /// The Mini, 2026-11-29: nothing to copy, yet comparing 109,000 files over WiFi took about two
+    /// minutes. Priced per file copied, that run was "nothing"; priced per file looked at, it is two minutes.
+    func testANothingChangedRunCostsItsLook() {
+        var m = DriveMemory(name: "Pylon")
+        m.add(.init(smallFiles: 300, bigMB: 0, looking: 120, small: 3, big: 0, finishing: 1, lookedFiles: 109_000))
+        let guess = m.estimate(smallFiles: 0, bigMB: 0, lookedFiles: 109_000, defaults: (1.0 / 40, 1.0 / 20))
+        XCTAssertEqual(guess, 120, accuracy: 3)
+        XCTAssertEqual(m.lookingPerFile!, 120.0 / 109_000, accuracy: 1e-9)
     }
 
     func testRecentRunsCountMost() {

@@ -469,14 +469,15 @@ struct SourceRow: View {
             .menuStyle(.borderlessButton).fixedSize()
             .tint(Palette.soft)
             .help("Junk files: caches, temp files, and build folders that rebuild from the code beside them")
+            .allowsHitTesting(!view.runner.running)   // a running backup's folders stay as they are; the ⓘ still opens
             Button { view.edit { $0.sources.removeAll { $0.id == s.id } } } label: {
                 Image(systemName: "xmark.circle.fill").font(.system(size: 17))
             }
             .buttonStyle(.plain).foregroundStyle(Palette.soft)
             .help("Remove \(s.name) from Sources")
+            .allowsHitTesting(!view.runner.running)
         }
         .padding(.horizontal, 28).padding(.vertical, 12)
-        .allowsHitTesting(!view.runner.running)
         .help(s.path)
     }
 

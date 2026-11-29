@@ -13,9 +13,10 @@ public struct DriveMemory: Codable, Sendable, Equatable {
         public var small: Double            // seconds spent on small files
         public var big: Double              // seconds spent on big files
         public var finishing: Double        // seconds after the last file
-        public init(date: Date = Date(), smallFiles: Int, bigMB: Double, looking: Double, small: Double, big: Double, finishing: Double) {
+        public var lookedFiles: Int?        // files in the sources, every one compared (nil: runs before 0.1.22)
+        public init(date: Date = Date(), smallFiles: Int, bigMB: Double, looking: Double, small: Double, big: Double, finishing: Double, lookedFiles: Int? = nil) {
             self.date = date; self.smallFiles = smallFiles; self.bigMB = bigMB
-            self.looking = looking; self.small = small; self.big = big; self.finishing = finishing
+            self.looking = looking; self.small = small; self.big = big; self.finishing = finishing; self.lookedFiles = lookedFiles
         }
     }
 
@@ -43,15 +44,23 @@ public struct DriveMemory: Codable, Sendable, Equatable {
     /// Only runs with enough of that kind of work to mean something.
     public var secondsPerSmallFile: Double? { weighted { $0.smallFiles >= 200 ? $0.small / Double($0.smallFiles) : nil } }
     public var secondsPerMB: Double? { weighted { $0.bigMB >= 100 ? $0.big / $0.bigMB : nil } }
-    /// Looking and finishing grow with how much there is: priced per file copied.
-    public var lookingPerFile: Double? { weighted { r in let n = r.smallFiles + max(1, Int(r.bigMB / 50)); return n >= 200 ? r.looking / Double(n) : nil } }
+    /// Looking grows with every file in the sources (each one is compared, copied or not). Runs
+    /// from before that was counted teach nothing here: priced per file copied, a run with little
+    /// to copy made looking look hours long.
+    public var lookingPerFile: Double? { weighted { r in r.lookedFiles.flatMap { $0 >= 200 ? r.looking / Double($0) : nil } } }
+    /// Before a drive has its own: looking at a file costs about a third of copying a small one
+    /// (the Mini's first full run over WiFi, 0.1.13: 402 s looking, 1,150 s copying, 109,000 files).
+    public static let lookShare = 0.35
+    /// Finishing (folder dates, the final flush) grows with what was copied.
     public var finishingPerFile: Double? { weighted { r in let n = r.smallFiles + max(1, Int(r.bigMB / 50)); return n >= 200 ? r.finishing / Double(n) : nil } }
 
-    /// The whole run, from what is planned.
-    public func estimate(smallFiles: Int, bigMB: Double, defaults: (small: Double, mb: Double)) -> Double {
+    /// The whole run, from what is planned: `lookedFiles` is every file in the sources (nil: the
+    /// files to copy stand in for it).
+    public func estimate(smallFiles: Int, bigMB: Double, lookedFiles: Int? = nil, defaults: (small: Double, mb: Double)) -> Double {
         let n = Double(smallFiles + max(1, Int(bigMB / 50)))
         return Double(smallFiles) * (secondsPerSmallFile ?? defaults.small)
              + bigMB * (secondsPerMB ?? defaults.mb)
-             + n * ((lookingPerFile ?? 0) + (finishingPerFile ?? 0))
+             + Double(lookedFiles ?? 0) * (lookingPerFile ?? (secondsPerSmallFile ?? defaults.small) * Self.lookShare)
+             + n * (finishingPerFile ?? 0)
     }
 }
