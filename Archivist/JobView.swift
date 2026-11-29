@@ -91,6 +91,16 @@ struct JobView: View {
                 if now != before && now == .present { kick(force: true) }   // back again: measure what is there
             }
         }
+        // A comparison over JobStore.recheckAfter old is counted again in the background (a
+        // network share sends no change notes). The open tab only, never over a walk or a backup.
+        .task(id: job.id) {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 600_000_000_000)
+                guard !Task.isCancelled, !preset, !runner.running, store.walks[job.id] == nil,
+                      job.sources.contains(where: { store.stale(job, $0) }) else { continue }
+                kick()
+            }
+        }
         // macOS reported a change in one of this backup's local folders: count those again, at most
         // once per 2 minutes (a busy folder changes all the time), never losing the last change.
         .task(id: store.changed.contains(job.id)) {
@@ -172,9 +182,10 @@ struct JobView: View {
             let t = Date()
             // The saved record is the truth: a folder already compared under this setup is not
             // counted again on open, tab switch or return to the app (Start compares it anyway).
-            // Only new folders, changed setups and folders macOS reports changed (force) walk.
+            // Only new folders, changed setups, folders macOS reports changed (force) and
+            // comparisons over JobStore.recheckAfter old walk.
             if store.missing.contains(s.id) { continue }   // not there: nothing to count
-            if let known = store.survey(j, s), s.skip || known.compared, !force || (localOnly && !JobStore.isLocal(s.readPath)) { continue }
+            if let known = store.survey(j, s), s.skip || (known.compared && !store.stale(j, s)), !force || (localOnly && !JobStore.isLocal(s.readPath)) { continue }
             if s.skip {   // an Exclude row is never compared: it isn't copied
                 if let size = await JobView.walk({ stop in try Survey.size(of: s.readPath, excluded: j.excluded(in: s), patterns: s.namesLeftOut, stop: stop, pause: pause) }) {
                     store.walked(j, s, size)
@@ -201,8 +212,7 @@ struct JobView: View {
     }
 
     /// What this backup still has to copy, one number for the header, the space bar and its warning:
-    /// while running, what is left of the run; before, every measured source's bytes to copy,
-    /// minus the live and unreadable files its row already calls up to date.
+    /// while running, what is left of the run; before, every measured source's bytes to copy.
     var needed: Int64 {
         if runner.running { let o = runner.overall; return max(0, o.bytesTotal - o.bytes) }
         let j = job
@@ -237,7 +247,7 @@ struct JobView: View {
     /// that finished with the same setup is not repeated.
     func kick(resume: Bool = false, force: Bool = false, localOnly: Bool = false) {
         let key = refreshKey, id = job.id, store = store
-        let known = job.sources.allSatisfy { s in store.survey(job, s).map { s.skip || $0.compared } ?? false }
+        let known = job.sources.allSatisfy { s in store.survey(job, s).map { s.skip || ($0.compared && !store.stale(job, s)) } ?? false }
         if resume, store.walks[id]?.key == key || store.walkedKey[id] == key || known {
             Task { await refreshDestination(); await lookForSources() }   // no count: the destination and the folders, looked at again
             return
@@ -436,7 +446,7 @@ struct SourceRow: View {
                 Text(s.name).font(Typeface.text(15, .semibold)).foregroundStyle(Palette.ink.opacity(s.skip ? 0.5 : 1))
                 HStack(spacing: 5) {
                     Text(status).font(Typeface.text(12.5)).foregroundStyle(statusColor).lineLimit(1)
-                    if !folder.groups.isEmpty { InfoDot(title: settled ? "Everything else is backed up." : "From the last backup", groups: folder.groups) }
+                    if !folder.groups.isEmpty { InfoDot(title: folder.needed > 0 ? "\(bytes(folder.needed)) waits for the next backup. Everything else is backed up." : "Everything else is backed up.", groups: folder.groups) }
                 }
             }
             Spacer(minLength: 8)
@@ -472,11 +482,7 @@ struct SourceRow: View {
 
     private var survey: Survey? { view.surveys[source.id] }
 
-    /// Everything still to copy is either live (changed after the last finished backup started:
-    /// files an app keeps open, like logs and databases) or could not be read last time. Then the
-    /// folder is backed up, and saying "not backed up yet" in red read as a failure (Helios, 2026-11-28).
     private var folder: FolderView { view.store.folder(view.job, source) }
-    private var settled: Bool { folder.settled }
     private var status: String { SourceRow.words(view.job, source, store: view.store) }
 
     /// A folder row's words, in one place: the row and the dev state read the same.
@@ -489,30 +495,19 @@ struct SourceRow: View {
         let size = bytes(v.bytes)
         if !v.compared { return "\(size), calculating…" }
         let folder = store.folder(job, source)
-        let state: String
-        if folder.settled { state = "up to date" }
-        else if !v.destinationExists { state = "not backed up yet" }
-        else if v.toCopy == 0 { state = v.toRetire > 0 ? "small changes not backed up yet" : "up to date" }   // deletions too
-        else if v.bytesToCopy >= v.bytes { state = "not backed up yet" }   // everything is new: the same size twice says nothing
-        else { state = v.bytesToCopy > 0 ? "\(bytes(v.bytesToCopy)) not backed up yet" : "small changes not backed up yet" }
-        // A comparison over an hour old says when it was made: a folder on a network share sends
-        // no change notes, so the row knows only what it saw then (Time Machine says "last backup").
-        var asOf = ""
-        if let t = folder.checked, Date().timeIntervalSince(t) > 3600 {
-            let f = DateFormatter()
-            f.doesRelativeDateFormatting = true
-            f.dateStyle = Calendar.current.isDateInToday(t) ? .none : .medium
-            f.timeStyle = Calendar.current.isDateInToday(t) ? .short : .none
-            asOf = " as of " + f.string(from: t)
-        }
-        return "\(size), \(state)\(asOf)"
+        // Current: the last backup ran to its end; what it left and what changed since sit in the ⓘ.
+        // No "as of": the last backup's time is under the destination, and an "as of" over red
+        // words read as a failure (Helios, 2026-11-29).
+        if folder.current { return "\(size), current" }
+        if !v.destinationExists || v.bytesToCopy >= v.bytes { return "\(size), not backed up yet" }   // all new: the same size twice says nothing
+        return v.bytesToCopy > 0 ? "\(size), \(bytes(v.bytesToCopy)) not backed up yet" : "\(size), small changes not backed up yet"
     }
 
     private var statusColor: Color {
         if Access.shared.isWaiting(source.readPath) { return Palette.warn }
+        if view.store.missing.contains(source.id) { return Palette.warn }
         guard let v = survey, v.compared, !source.skip else { return Palette.soft }
-        if settled { return Palette.good }
-        return !v.destinationExists || v.toCopy > 0 || v.toRetire > 0 ? Palette.due : Palette.good   // red: still to copy; green: up to date
+        return folder.current ? Palette.good : Palette.due   // green: current; red: never backed up here
     }
 
 }
@@ -620,7 +615,7 @@ struct DestinationPane: View {
                     }
                 }
                 .buttonStyle(.plain).frame(maxWidth: .infinity).padding(.top, 8)
-                Text("Last backup: " + (job.lastGood.map { lastWords($0, job.lastBytes) } ?? "—"))   // the last one that ran to its end
+                Text("Last backup: " + (job.lastGood.map(lastWords) ?? "—"))   // the last one that ran to its end
                     .font(Typeface.text(12)).foregroundStyle(Palette.soft).frame(maxWidth: .infinity).padding(.top, 3)
             } else {
                 DropHint(icon: job.icon, text: "Drop the destination folder here", action: view.chooseDestination)
@@ -640,12 +635,12 @@ struct DestinationPane: View {
         } isTargeted: { over = $0 }
     }
 
-    private func lastWords(_ when: Date, _ size: Int64?) -> String {
+    private func lastWords(_ when: Date) -> String {   // the time only: each row says its size
         let f = DateFormatter()
         f.doesRelativeDateFormatting = true
         f.dateStyle = .medium
         f.timeStyle = .short
-        return f.string(from: when) + (size.flatMap { $0 > 0 ? ", " + bytes($0) : nil } ?? "")
+        return f.string(from: when)
     }
 
     /// "My Drive / Backups": the drive, then the folder inside it (just the drive at its top).
@@ -1294,12 +1289,23 @@ struct InfoCard: View {
     var onDone: (() -> Void)? = nil
     @State var showFiles = false
 
-    static func groups(live: [String], unreadable: [String]) -> [FileGroup] {
+    static func groups(live: [String], unreadable: [String], changed: [String] = [], changedCount: Int = 0, deleted: Int = 0) -> [FileGroup] {
         var g: [FileGroup] = []
         if !live.isEmpty {
-            g.append(FileGroup(sentence: live.count == 1 ? "1 file was in use and changed during the backup. It will be copied next time."
-                                                         : "\(live.count) files were in use and changed during the backup. They will be copied next time.",
+            g.append(FileGroup(sentence: live.count == 1 ? "1 file was open and changed during the backup. It will be copied next time."
+                                                         : "\(live.count) files were open and changed during the backup. They will be copied next time.",
                                paths: live))
+        }
+        let n = max(changedCount, changed.count)
+        if n > 0 {
+            g.append(FileGroup(sentence: n == 1 ? "1 file changed since the last backup. It will be copied next time."
+                                                : "\(n.formatted()) files changed since the last backup. They will be copied next time.",
+                               paths: changed))
+        }
+        if deleted > 0 {
+            g.append(FileGroup(sentence: deleted == 1 ? "1 file was deleted since the last backup. Its copy moves to the archive next time."
+                                                      : "\(deleted.formatted()) files were deleted since the last backup. Their copies move to the archive next time.",
+                               paths: []))
         }
         if !unreadable.isEmpty {
             g.append(FileGroup(sentence: (unreadable.count == 1 ? "1 file couldn't be read, so it was skipped." : "\(unreadable.count) files couldn't be read, so they were skipped.")

@@ -14,7 +14,7 @@ struct FolderState: Codable {
     var size: Survey?            // files and bytes in the source, from the last count or backup
     var compare: Survey?         // compared with the destination
     var compareSetup = ""
-    var compared: Date?          // when: a row never claims "up to date" for longer than it knows
+    var compared: Date?          // when: counted again once older than JobStore.recheckAfter
     var run: FolderRun?          // the last backup of this folder that ended cleanly
     var runSetup = ""
 }
@@ -33,10 +33,10 @@ struct FolderView {
     var size: Survey?
     var compare: Survey?         // nil: not compared under the current setup
     var checked: Date?           // when that comparison was made
-    var settled = false          // all that is left is in use or unreadable: the folder is backed up
+    var current = false          // green "current": backed up; whatever is left waits in the ⓘ for next time
     var groups: [FileGroup] = [] // the ⓘ
-    /// Bytes still to copy that a backup will copy: none when settled.
-    var needed: Int64 { guard let c = compare, !settled else { return 0 }; return c.bytesToCopy }
+    /// Bytes the next backup will copy (the space it needs), files left last time included.
+    var needed: Int64 { compare?.bytesToCopy ?? 0 }
 }
 
 extension JobStore {
@@ -65,26 +65,35 @@ extension JobStore {
         let compare = f.compareSetup == setup ? f.compare : nil
         let run = f.runSetup == setup ? f.run : nil
         var view = FolderView(size: f.size ?? compare, compare: compare, checked: compare == nil ? nil : f.compared)
-        var live: [String] = [], unreadable: [String] = []
-        // Settled: everything still to copy changed while the last backup ran (in use) or could
-        // not be read by it. A file changed before it started or after it ended is a real change.
-        if let c = compare, let r = run, c.destinationExists, c.toCopy > 0, c.toRetire == 0, c.pending.count == c.toCopy {
-            let refused = Set(r.unreadable), start = r.start.timeIntervalSince1970 - 2, end = r.end.timeIntervalSince1970 + 2
-            view.settled = true
-            for (path, mtime) in c.pending {
-                if mtime > end { view.settled = false; break }
-                if refused.contains(path) { unreadable.append(path) }
-                else if mtime >= start { live.append(path) }
-                else { view.settled = false; break }
-            }
-        }
-        if !view.settled { live = run?.inUse ?? []; unreadable = run?.unreadable ?? [] }
-        let refused = Set(unreadable)
-        let problems = (run?.problems ?? []).filter { p in !refused.contains { p.hasPrefix("copy " + $0 + ": ") } }
+        guard let c = compare else { return view }
+        // Current: the last backup of this folder ran to its end under this setup (Time Machine and
+        // CCC show the last backup's result, not a live count). What it could not copy (open,
+        // unreadable) and what changed since go in the ⓘ: the next backup takes them. Without a
+        // backup yet, a folder is current only when the destination already holds all of it.
+        view.current = c.destinationExists && (run != nil || (c.toCopy == 0 && c.toRetire == 0))
+        guard let r = run, view.current else { return view }
+        // A full list of what is left (up to Survey.pendingLimit files) drops files since copied or gone.
+        let complete = c.pending.count == c.toCopy, left = Set(c.pending.keys)
+        let refused = complete ? Set(r.unreadable).intersection(left) : Set(r.unreadable)
+        let open = (complete ? Set(r.inUse).intersection(left) : Set(r.inUse)).subtracting(refused)
+        let later = left.subtracting(refused).subtracting(open)
+        let newer = complete ? later.count : max(later.count, c.toCopy - refused.count - open.count)
+        let problems = r.problems.filter { p in !r.unreadable.contains { p.hasPrefix("copy " + $0 + ": ") } }   // said once, in the unreadable group
         let sorted = ProblemWords.groups(problems)
-        view.groups = InfoCard.groups(live: live.sorted(), unreadable: unreadable.sorted()) + sorted.groups
-            + sorted.other.map { FileGroup(sentence: $0, paths: []) }
+        view.groups = InfoCard.groups(live: open.sorted(), unreadable: refused.sorted(), changed: later.sorted(), changedCount: newer, deleted: c.toRetire)
+            + sorted.groups + sorted.other.map { FileGroup(sentence: $0, paths: []) }
         return view
+    }
+
+    /// A network share sends no change notes, so a comparison this old is counted again, quietly,
+    /// while its tab is open: the row keeps its words until the new count lands.
+    static let recheckAfter: TimeInterval = 2 * 3600
+
+    /// Its comparison holds under this setup but is older than `recheckAfter`.
+    func stale(_ job: Job, _ s: Source) -> Bool {
+        guard !s.skip, !missing.contains(s.id), let f = folders[s.id], f.compareSetup == JobStore.setup(job, s),
+              f.compare != nil, let t = f.compared else { return false }
+        return Date().timeIntervalSince(t) > JobStore.recheckAfter
     }
 
     /// A folder's comparison if it holds under the current setup, else its size alone.

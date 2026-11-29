@@ -181,8 +181,8 @@ enum DevControl {
             let o = r?.overall
             var d: [String: Any] = ["title": j.title, "id": j.id.uuidString, "destination": j.destination ?? "",
                                     "sources": j.sources.map(\.path), "lastResult": j.lastResult ?? "", "schedule": j.schedule.words]
-            // Each source row as the window reads it: size, what is still to copy, and whether what is
-            // left is only live or unreadable files (shown "up to date" with an info dot).
+            // Each source row as the window reads it: size, what is still to copy, whether it is
+            // current (last backup ran to its end), and its ⓘ sentences.
             d["walking"] = store.walks[j.id] != nil
             d["changed"] = store.changed.contains(j.id)
             d["needed"] = JobView(storeOverride: store, jobID: j.id).needed
@@ -195,7 +195,7 @@ enum DevControl {
                 }
                 if let n = store.counted[s.id] { row["counting"] = n }
                 let f = store.folder(j, s)
-                row["settled"] = f.settled; row["info"] = f.groups.map(\.sentence)
+                row["current"] = f.current; row["info"] = f.groups.map(\.sentence)
                 if let t = f.checked { row["checkedAgo"] = Int(Date().timeIntervalSince(t)) }
                 row["words"] = SourceRow.words(j, s, store: store)
                 return row

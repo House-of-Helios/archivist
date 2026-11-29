@@ -247,7 +247,7 @@ final class JobStore {
     @ObservationIgnored private var clock: Task<Void, Never>?
     /// Backups whose local folders macOS reported changed since their last count; and the
     /// watchers that report it, one per backup, kept here so every tab is watched, not only the
-    /// open one (a network share sends no change notes: its rows say "as of" when old).
+    /// open one (a network share sends no change notes: JobStore.recheckAfter counts it again).
     var changed: Set<Job.ID> = []
     var missing: Set<Source.ID> = []   // source folders a count found not there
     @ObservationIgnored var localCheck: [Job.ID: Date] = [:]   // each backup's last recheck after a change note
