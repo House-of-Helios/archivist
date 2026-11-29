@@ -86,28 +86,23 @@ struct JobView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard !preset, let d = job.destination, !runner.running else { continue }
-                let now = await JobView.where_(d)
-                if now != destinationState {
-                    store.destinationStates[d] = now
-                    if now == .present { kick() }   // back again: measure what is there
-                }
+                let before = destinationState
+                let now = await store.checkDestination(d)
+                if now != before && now == .present { kick(force: true) }   // back again: measure what is there
             }
         }
-        .task(id: watchKey) {
-            // Recheck when anything changes on either side (macOS file events; a network share
-            // may not send them, so coming back to the app rechecks too).
-            // Each recheck walks every source (a million files is a minute of full CPU), and a busy
-            // folder changes all the time: so at most one recheck per 2 minutes, and none while
-            // Archivist is in the background (coming back to it rechecks).
-            for await _ in FolderWatch.changes(of: watchPaths) where !runner.running {
-                guard NSApp.isActive, Date().timeIntervalSince(JobView.lastCheck) > 120, !measuring else { continue }
-                kick()
-            }
+        // macOS reported a change in one of this backup's local folders: count those again, at most
+        // once per 2 minutes (a busy folder changes all the time), never losing the last change.
+        .task(id: store.changed.contains(job.id)) {
+            guard store.changed.contains(job.id), !preset else { return }
+            let wait = max(0, 120 - Date().timeIntervalSince(store.localCheck[job.id] ?? .distantPast))   // this backup's own last look
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1e9)) }
+            guard !Task.isCancelled, !runner.running else { return }
+            store.changed.remove(job.id)
+            store.localCheck[job.id] = Date()
+            kick(force: true, localOnly: true)
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            guard !runner.running, Date().timeIntervalSince(JobView.lastCheck) > 120, !measuring else { return }
-            kick()
-        }
+
     }
 
     // MARK: looking things up
@@ -118,8 +113,6 @@ struct JobView: View {
 
     /// Sources only: the destination changes only through Archivist (and its presence is
     /// checked every 3 s), and watching it re-walked every source every 2 minutes all night.
-    private var watchPaths: [String] { job.sources.map(\.readPath) }
-    private var watchKey: String { watchPaths.joined(separator: "|") }
 
     /// Is the destination there, or is its folder or its whole drive gone? One look, no walk.
     nonisolated static func where_(_ d: String) async -> DestinationState {
@@ -142,15 +135,14 @@ struct JobView: View {
     }
 
     /// When the sources were last walked: rechecks from file events and returning to the app wait 2 minutes.
-    @MainActor static var lastCheck = Date.distantPast
 
-    func refresh() async {
+    func refresh(force: Bool = false, localOnly: Bool = false) async {
         store.measuringJobs.remove(job.id)   // a cancelled walk left it set
         guard !preset else { return }
         let j = job
         await refreshDestination()
+        await lookForSources()
         guard !runner.running else { return }   // a backup under way walks the trees itself
-        JobView.lastCheck = Date()
         Access.shared.touch(j.sources.map(\.readPath) + [j.destination].compactMap { $0 })   // any permission popup shows now, not after Start
         for p in j.sources.map(\.readPath) where drives[p] == nil {
             if let d = await Task.detached(operation: { try? Drive.of(path: p) }).value { store.drives[p] = d }
@@ -178,16 +170,20 @@ struct JobView: View {
         defer { if !Task.isCancelled { store.measuringJobs.remove(id) } }
         for s in j.sources {
             let t = Date()
+            // The saved record is the truth: a folder already compared under this setup is not
+            // counted again on open, tab switch or return to the app (Start compares it anyway).
+            // Only new folders, changed setups and folders macOS reports changed (force) walk.
+            if store.missing.contains(s.id) { continue }   // not there: nothing to count
+            if let known = store.survey(j, s), s.skip || known.compared, !force || (localOnly && !JobStore.isLocal(s.readPath)) { continue }
             if s.skip {   // an Exclude row is never compared: it isn't copied
-                guard store.surveys[s.id] == nil else { continue }
                 if let size = await JobView.walk({ stop in try Survey.size(of: s.readPath, excluded: j.excluded(in: s), patterns: s.namesLeftOut, stop: stop, pause: pause) }) {
-                    store.surveys[s.id] = size
+                    store.walked(j, s, size)
                 }
             } else {
                 let target = j.target(for: s) ?? "/nonexistent-archivist-destination"
                 let full = await JobView.walk({ stop in
                     try Survey.of(source: s.readPath, destination: target, excluded: j.excluded(in: s), patterns: s.namesLeftOut, stop: stop, pause: pause,
-                                  onSize: { size in DispatchQueue.main.async { if store.surveys[s.id]?.compared != true { store.surveys[s.id] = size } } },
+                                  onSize: { size in DispatchQueue.main.async { if store.survey(j, s)?.compared != true { store.walked(j, s, size) } } },
                                   onCount: { n in DispatchQueue.main.async { store.counted[s.id] = n } },
                                   onListing: { entries, unreadable in
                                       let rules = JobStore.rules(j, s)
@@ -195,13 +191,13 @@ struct JobView: View {
                 })
                 store.counted[s.id] = nil
                 if let full {
-                    store.surveys[s.id] = full
+                    store.walked(j, s, full)
                     DevLog.write(String(format: "counted: %@, %d files, %d to copy, %.1f s", s.name, full.files, full.toCopy, Date().timeIntervalSince(t)))
                 }
             }
             if Task.isCancelled { return }
         }
-        if !Task.isCancelled { store.walkedKey[id] = refreshKey; store.saveSurveys() }
+        if !Task.isCancelled { store.walkedKey[id] = refreshKey; store.saveFolders() }
     }
 
     /// What this backup still has to copy, one number for the header, the space bar and its warning:
@@ -210,10 +206,7 @@ struct JobView: View {
     var needed: Int64 {
         if runner.running { let o = runner.overall; return max(0, o.bytesTotal - o.bytes) }
         let j = job
-        return j.sources.filter { !$0.skip }.reduce(Int64(0)) { sum, s in
-            guard let v = surveys[s.id], v.compared, SourceRow.settled(job: j, source: s, survey: v) == nil else { return sum }
-            return sum + v.bytesToCopy
-        }
+        return j.sources.filter { !$0.skip }.reduce(Int64(0)) { $0 + store.folder(j, $1).needed }
     }
     /// Every source on the destination's own APFS volume: copies are clones and take no room.
     var clones: Bool {
@@ -226,37 +219,32 @@ struct JobView: View {
     /// every tab of this destination shows them at once.
     func refreshDestination() async {
         guard !preset, let d = job.destination else { return }
-        let store = store
-        if store.drives[d] == nil, let dr = await Task.detached(operation: { try? Drive.of(path: d) }).value { store.drives[d] = dr }
-        if let room = await Task.detached(operation: { () -> (Int64, Int64)? in
-            let v = try? URL(fileURLWithPath: d).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
-            guard let free = v?.volumeAvailableCapacity, let total = v?.volumeTotalCapacity else { return nil }
-            return (Int64(free), Int64(total))
-        }).value {
-            store.spaces[d] = (free: room.0, total: room.1)
+        await store.lookUp(d)
+    }
+
+    /// Is each source folder still there? One look each, no count: a folder moved away since its
+    /// last count says "Folder not found", never its old status.
+    func lookForSources() async {
+        for s in job.sources {
+            let path = s.readPath
+            let there = await Task.detached { FileManager.default.fileExists(atPath: path) }.value
+            if there { store.missing.remove(s.id) } else { store.missing.insert(s.id) }
         }
-        // Is the destination still there? A deleted folder or an unplugged drive must say so.
-        store.destinationStates[d] = await JobView.where_(d)
     }
 
     /// The one way to start a walk: the walk under way for this backup, if any, is cancelled first.
     /// `resume` (the tab opened again, nothing changed): a walk still going carries on, and one
     /// that finished with the same setup is not repeated.
-    func kick(resume: Bool = false) {
+    func kick(resume: Bool = false, force: Bool = false, localOnly: Bool = false) {
         let key = refreshKey, id = job.id, store = store
-        if resume, store.walks[id]?.key == key || store.walkedKey[id] == key {
-            Task { await refreshDestination() }   // the walk carries on; the destination is looked at again
+        let known = job.sources.allSatisfy { s in store.survey(job, s).map { s.skip || $0.compared } ?? false }
+        if resume, store.walks[id]?.key == key || store.walkedKey[id] == key || known {
+            Task { await refreshDestination(); await lookForSources() }   // no count: the destination and the folders, looked at again
             return
         }
         store.walks[id]?.task.cancel()
-        // The setup changed since the last finished walk (destination, rules): the rows' old
-        // comparisons no longer hold; they keep their size and say "calculating" until compared.
-        if let walked = store.walkedKey[id], walked != key {
-            for s in job.sources { store.surveys[s.id]?.compared = false }
-            store.walkedKey[id] = nil
-        }
         let token = UUID()
-        let task = Task { await refresh(); if store.walks[id]?.token == token { store.walks[id] = nil; store.scheduleWalks() } }
+        let task = Task { await refresh(force: force, localOnly: localOnly); if store.walks[id]?.token == token { store.walks[id] = nil; store.scheduleWalks() } }
         store.walks[id] = (key, token, task)
         store.walkOrder.removeAll { $0 == id }; store.walkOrder.append(id)
         store.scheduleWalks()
@@ -323,7 +311,7 @@ struct JobView: View {
         Access.shared.touch([path])   // a removable or network drive asks now, while the person is here
         edit { j in
             j.destination = path
-            j.lastStart = nil; j.lastSkipped = [:]; j.lastProblems = [:]; j.lastGood = nil; j.lastBytes = nil   // the last backup belongs to the old destination
+            j.lastGood = nil; j.lastBytes = nil   // the last backup belongs to the old destination (folder records carry their own setup)
             if !j.lookChosen { let l = Contrast.look(for: path, pool: Job.icons); j.icon = l.icon; j.color = l.color }
         }
     }
@@ -448,7 +436,7 @@ struct SourceRow: View {
                 Text(s.name).font(Typeface.text(15, .semibold)).foregroundStyle(Palette.ink.opacity(s.skip ? 0.5 : 1))
                 HStack(spacing: 5) {
                     Text(status).font(Typeface.text(12.5)).foregroundStyle(statusColor).lineLimit(1)
-                    if !leftOut.isEmpty { InfoDot(title: settled != nil ? "Everything else is backed up." : "From the last backup", groups: leftOut) }
+                    if !folder.groups.isEmpty { InfoDot(title: settled ? "Everything else is backed up." : "From the last backup", groups: folder.groups) }
                 }
             }
             Spacer(minLength: 8)
@@ -487,53 +475,43 @@ struct SourceRow: View {
     /// Everything still to copy is either live (changed after the last finished backup started:
     /// files an app keeps open, like logs and databases) or could not be read last time. Then the
     /// folder is backed up, and saying "not backed up yet" in red read as a failure (Helios, 2026-11-28).
-    private var settled: (live: [String], unreadable: [String])? { SourceRow.settled(job: view.job, source: source, survey: survey) }
-    /// Everything the last backup left out of this folder, in one place, the ⓘ (Helios: a warning
-    /// triangle beside it said the same thing twice, louder): in use and unreadable files when they
-    /// are all that is left, and the run's other problems here (icons, files deleted meanwhile).
-    private var leftOut: [FileGroup] {
-        let q = settled
-        let unreadable = Set(q?.unreadable ?? view.job.lastSkipped[source.id.uuidString] ?? [])
-        let problems = (view.job.lastProblems[source.id.uuidString] ?? []).filter { p in
-            !unreadable.contains { p.hasPrefix("copy " + $0 + ": ") }   // already named as unreadable
-        }
-        let sorted = ProblemWords.groups(problems)
-        return InfoCard.groups(live: q?.live ?? [], unreadable: q?.unreadable ?? []) + sorted.groups
-            + sorted.other.map { FileGroup(sentence: $0, paths: []) }
-    }
+    private var folder: FolderView { view.store.folder(view.job, source) }
+    private var settled: Bool { folder.settled }
+    private var status: String { SourceRow.words(view.job, source, store: view.store) }
 
-    static func settled(job: Job, source: Source, survey: Survey?) -> (live: [String], unreadable: [String])? {
-        guard let v = survey, v.compared, v.destinationExists, v.toCopy > 0, v.toRetire == 0, v.pending.count == v.toCopy,
-              let start = job.lastStart?.timeIntervalSince1970, let end = (job.lastGood ?? job.lastRun)?.timeIntervalSince1970 else { return nil }
-        let skipped = Set(job.lastSkipped[source.id.uuidString] ?? [])
-        var live: [String] = [], unreadable: [String] = []
-        for (path, mtime) in v.pending {
-            if mtime > end + 2 { return nil }   // changed after the backup ended: a real change, the plain red count
-            if skipped.contains(path) { unreadable.append(path) }
-            else if mtime >= start - 2 { live.append(path) }   // changed while the backup ran (2 s: dates are rounded)
-            else { return nil }   // older than the backup yet not copied: not a live file
-        }
-        return (live.sorted(), unreadable.sorted())
-    }
-
-
-    private var status: String {
+    /// A folder row's words, in one place: the row and the dev state read the same.
+    @MainActor static func words(_ job: Job, _ source: Source, store: JobStore) -> String {
         if Access.shared.isWaiting(source.readPath) { return "Waiting for your OK" }   // the bottom line says where
+        let survey = store.survey(job, source)
         if source.skip { return survey.map { "\(bytes($0.bytes)), excluded" } ?? "Excluded" }
-        guard let v = survey else { return view.counted[source.id].map { "Calculating… \($0.formatted()) files" } ?? "Calculating…" }
+        if store.missing.contains(source.id) { return "Folder not found" }
+        guard let v = survey else { return store.counted[source.id].map { "Calculating… \($0.formatted()) files" } ?? "Calculating…" }
         let size = bytes(v.bytes)
         if !v.compared { return "\(size), calculating…" }
-        if settled != nil { return "\(size), up to date" }
-        if !v.destinationExists { return "\(size), not backed up yet" }
-        if v.toCopy == 0 { return v.toRetire > 0 ? "\(size), small changes not backed up yet" : "\(size), up to date" }   // deletions too
-        if v.bytesToCopy >= v.bytes { return "\(size), not backed up yet" }   // everything is new: the same size twice says nothing
-        return v.bytesToCopy > 0 ? "\(size), \(bytes(v.bytesToCopy)) not backed up yet" : "\(size), small changes not backed up yet"
+        let folder = store.folder(job, source)
+        let state: String
+        if folder.settled { state = "up to date" }
+        else if !v.destinationExists { state = "not backed up yet" }
+        else if v.toCopy == 0 { state = v.toRetire > 0 ? "small changes not backed up yet" : "up to date" }   // deletions too
+        else if v.bytesToCopy >= v.bytes { state = "not backed up yet" }   // everything is new: the same size twice says nothing
+        else { state = v.bytesToCopy > 0 ? "\(bytes(v.bytesToCopy)) not backed up yet" : "small changes not backed up yet" }
+        // A comparison over an hour old says when it was made: a folder on a network share sends
+        // no change notes, so the row knows only what it saw then (Time Machine says "last backup").
+        var asOf = ""
+        if let t = folder.checked, Date().timeIntervalSince(t) > 3600 {
+            let f = DateFormatter()
+            f.doesRelativeDateFormatting = true
+            f.dateStyle = Calendar.current.isDateInToday(t) ? .none : .medium
+            f.timeStyle = Calendar.current.isDateInToday(t) ? .short : .none
+            asOf = " as of " + f.string(from: t)
+        }
+        return "\(size), \(state)\(asOf)"
     }
 
     private var statusColor: Color {
         if Access.shared.isWaiting(source.readPath) { return Palette.warn }
         guard let v = survey, v.compared, !source.skip else { return Palette.soft }
-        if settled != nil { return Palette.good }
+        if settled { return Palette.good }
         return !v.destinationExists || v.toCopy > 0 || v.toRetire > 0 ? Palette.due : Palette.good   // red: still to copy; green: up to date
     }
 
@@ -642,7 +620,7 @@ struct DestinationPane: View {
                     }
                 }
                 .buttonStyle(.plain).frame(maxWidth: .infinity).padding(.top, 8)
-                Text("Last backup: " + ((job.lastGood ?? job.lastRun).map { lastWords($0, job.lastBytes) } ?? "—"))   // the last one that ran to its end
+                Text("Last backup: " + (job.lastGood.map { lastWords($0, job.lastBytes) } ?? "—"))   // the last one that ran to its end
                     .font(Typeface.text(12)).foregroundStyle(Palette.soft).frame(maxWidth: .infinity).padding(.top, 3)
             } else {
                 DropHint(icon: job.icon, text: "Drop the destination folder here", action: view.chooseDestination)
@@ -699,7 +677,7 @@ struct Missing: View {
             if view.destinationState == .folderMissing {
                 Button("Create it again") {
                     try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
-                    view.kick()
+                    view.kick(force: true)
                 }.buttonStyle(PrimaryButton())
             }
             Button("Change location", action: view.chooseDestination).buttonStyle(QuietButton())
@@ -1397,7 +1375,8 @@ enum ProblemWords {
                    "N files' custom icons or Finder data couldn't be copied; the files themselves are backed up.")
         add(details, "1 file is backed up without some of its hidden details.", "N files are backed up without some of their hidden details.")
         add(gone, "1 file was deleted by another app while the backup ran.", "N files were deleted by other apps while the backup ran.")
-        add(refused, "1 file couldn't be copied.", "N files couldn't be copied.")
+        add(refused, "1 file couldn't be copied. Usually a file macOS protects, one another app keeps locked, or a shortcut that points nowhere.",
+                     "N files couldn't be copied. Usually files macOS protects, ones other apps keep locked, or shortcuts that point nowhere.")
         add(clash, "1 file has the same name as another but for capital letters, which the destination can't tell apart; it was left out.",
                    "N files have the same name as others but for capital letters, which the destination can't tell apart; they were left out.")
         return (g, other)

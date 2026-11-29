@@ -77,10 +77,7 @@ struct Job: Codable, Identifiable, Hashable {
     var lastState: String?           // a few words: where this backup stands
     var lastPast: String?
     var lastBytes: Int64?                            // size of the last backup's source, for "Last backup: date, size"
-    var lastStart: Date?                             // when the last finished backup started: files changed after it are live, not missed
     var lastGood: Date?                              // when the last backup that ran to its end finished: "Last backup", with lastBytes
-    var lastSkipped: [String: [String]] = [:]        // source id → files the last backup could not read (bounded at 200 each)
-    var lastProblems: [String: [String]] = [:]       // source id → the last backup's other problems there (bounded at 200 each)
     var icon: String = Job.icons.randomElement()!   // a picture per backup, so a glance tells them apart
     var color: String = Nippon.colors.randomElement()!.hex
     var lookChosen = false                           // picked by hand in Settings: then it never follows the destination
@@ -155,10 +152,7 @@ struct Job: Codable, Identifiable, Hashable {
         lastState = try c.decodeIfPresent(String.self, forKey: .lastState)
         lastPast = try c.decodeIfPresent(String.self, forKey: .lastPast)
         lastBytes = try c.decodeIfPresent(Int64.self, forKey: .lastBytes)
-        lastStart = try c.decodeIfPresent(Date.self, forKey: .lastStart)
         lastGood = try c.decodeIfPresent(Date.self, forKey: .lastGood)
-        lastSkipped = try c.decodeIfPresent([String: [String]].self, forKey: .lastSkipped) ?? [:]
-        lastProblems = try c.decodeIfPresent([String: [String]].self, forKey: .lastProblems) ?? [:]
         schedule = (try? c.decodeIfPresent(Schedule.self, forKey: .schedule)) ?? .byHand   // older shapes fall back
         destinationKind = try c.decodeIfPresent(DriveKind.self, forKey: .destinationKind)
         keepDeleted = try c.decodeIfPresent(Bool.self, forKey: .keepDeleted) ?? true
@@ -167,6 +161,7 @@ struct Job: Codable, Identifiable, Hashable {
         makeRoom = try c.decodeIfPresent(Bool.self, forKey: .makeRoom) ?? true
         threads = try c.decodeIfPresent(Int.self, forKey: .threads)
         lastRun = try c.decodeIfPresent(Date.self, forKey: .lastRun)
+        if lastGood == nil, lastBytes != nil { lastGood = lastRun }   // saved before lastGood: its last run had a size, so it finished
         destinationSince = try c.decodeIfPresent(Date.self, forKey: .destinationSince)
         scheduleSet = try c.decodeIfPresent(Date.self, forKey: .scheduleSet)
         // Backups saved before icons: a steady pick from the id, so it never changes between launches.
@@ -196,17 +191,9 @@ final class JobStore {
     /// while another title is shown.
     var runners: [Job.ID: Runner] = [:]
     var anyRunning: Bool { runners.values.contains { $0.running } }
-    /// What each source holds and how it compares, kept across tab switches.
-    var surveys: [Source.ID: Survey] = [:]
-    @ObservationIgnored private var surveysFile = URL(fileURLWithPath: "/dev/null")
-    /// The counts on disk, written when a walk finishes (small: a few numbers per source, and up
-    /// to 2,000 pending paths).
-    func saveSurveys() {
-        guard surveysFile.path != "/dev/null" else { return }
-        let ids = Set(jobs.flatMap { $0.sources.map(\.id) })
-        let out = Dictionary(uniqueKeysWithValues: surveys.filter { ids.contains($0.key) && $0.value.compared }.map { ($0.key.uuidString, $0.value) })
-        if let data = try? JSONEncoder().encode(out) { try? data.write(to: surveysFile, options: .atomic) }
-    }
+    /// Every source folder's record (Folders.swift): its size, comparison and last clean run.
+    var folders: [Source.ID: FolderState] = [:]
+    @ObservationIgnored var foldersFile = URL(fileURLWithPath: "/dev/null")
     /// The window's last listing of each source, for a Start soon after to copy from at once
     /// (the run listed the tree again: minutes before copying began, over WiFi).
     @ObservationIgnored var listings: [Source.ID: (at: Date, rules: String, entries: [Entry], unreadable: [String])] = [:]
@@ -227,20 +214,28 @@ final class JobStore {
             lookingUp.insert(d)   // one look per destination at a time: a hung share must not pile them up
             Task { @MainActor in
                 defer { self.lookingUp.remove(d) }
-                self.present[d] = await Task.detached(operation: { Darwin.access(d, F_OK) == 0 }).value
-                if self.drives[d] == nil, let dr = await Task.detached(operation: { try? Drive.of(path: d) }).value { self.drives[d] = dr }
-                if let room = await Task.detached(operation: { () -> (Int64, Int64)? in
-                    let v = try? URL(fileURLWithPath: d).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
-                    guard let free = v?.volumeAvailableCapacity, let total = v?.volumeTotalCapacity else { return nil }
-                    return (Int64(free), Int64(total))
-                }).value { self.spaces[d] = (free: room.0, total: room.1) }
+                await self.lookUp(d)
             }
         }
     }
+
+    /// The one look at a destination: is it there (folder, drive), and if so its drive and room.
+    /// The minute clock, a tab's refresh and the 3-second presence check all come here.
+    @MainActor @discardableResult func checkDestination(_ d: String) async -> JobView.DestinationState {
+        let state = await JobView.where_(d)
+        destinationStates[d] = state
+        return state
+    }
+    @MainActor func lookUp(_ d: String) async {
+        guard await checkDestination(d) == .present else { return }
+        if drives[d] == nil, let dr = await Task.detached(operation: { try? Drive.of(path: d) }).value { drives[d] = dr }
+        if let room = await Task.detached(operation: { () -> (Int64, Int64)? in
+            let v = try? URL(fileURLWithPath: d).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
+            guard let free = v?.volumeAvailableCapacity, let total = v?.volumeTotalCapacity else { return nil }
+            return (Int64(free), Int64(total))
+        }).value { spaces[d] = (free: room.0, total: room.1) }
+    }
     @ObservationIgnored private var lookingUp: Set<String> = []
-    /// Whether each destination path is there, from the minute's look off the main thread (the
-    /// scheduler asked the file system on the main thread, and a dead share froze the window).
-    var present: [String: Bool] = [:]
     /// Each destination's state and each backup's "cut off" mark, kept across tab switches.
     var destinationStates: [String: JobView.DestinationState] = [:]
     var interrupted: [Job.ID: Bool] = [:]
@@ -250,10 +245,36 @@ final class JobStore {
     /// The minute clock: scheduled backups and the destinations' look. Owned here, not by the
     /// window, so closing the window (Archivist keeps running for its schedules) does not stop it.
     @ObservationIgnored private var clock: Task<Void, Never>?
+    /// Backups whose local folders macOS reported changed since their last count; and the
+    /// watchers that report it, one per backup, kept here so every tab is watched, not only the
+    /// open one (a network share sends no change notes: its rows say "as of" when old).
+    var changed: Set<Job.ID> = []
+    var missing: Set<Source.ID> = []   // source folders a count found not there
+    @ObservationIgnored var localCheck: [Job.ID: Date] = [:]   // each backup's last recheck after a change note
+    @ObservationIgnored private var watchers: [Job.ID: (paths: [String], task: Task<Void, Never>)] = [:]
+    static func isLocal(_ path: String) -> Bool {
+        var fs = statfs()
+        return statfs(path, &fs) == 0 && fs.f_flags & UInt32(MNT_LOCAL) != 0
+    }
+    @MainActor func watchFolders() {
+        let live = Set(jobs.map(\.id))
+        for (id, w) in watchers where !live.contains(id) { w.task.cancel(); watchers[id] = nil }
+        for j in jobs {
+            let paths = j.sources.filter { !$0.skip }.map(\.readPath).filter(JobStore.isLocal)
+            if watchers[j.id]?.paths == paths { continue }
+            watchers[j.id]?.task.cancel()
+            let id = j.id
+            watchers[id] = (paths, Task { @MainActor in
+                for await _ in FolderWatch.changes(of: paths) { self.changed.insert(id) }
+            })
+        }
+    }
+
     @MainActor func startClock() {
         guard clock == nil else { return }
         clock = Task { @MainActor in
             while !Task.isCancelled {
+                self.watchFolders()
                 self.lookUpDestinations()
                 Scheduler.runDueInApp(self)
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
@@ -325,7 +346,10 @@ final class JobStore {
             guard let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
             var j = self.jobs[i]
             j.lastResult = summary; j.lastState = state; j.lastPast = past ?? j.lastPast
-            for (k, v) in self.runner(for: id).sourceProblems { j.lastProblems[k] = v.isEmpty ? nil : v }   // the sources this run reached
+            // Each folder this run finished cleanly: its record, from what the run just learned.
+            for (sid, r) in self.runner(for: id).folderRuns { if let s = j.sources.first(where: { $0.id == sid }) { self.ran(j, s, r.run, after: r.after) } }
+            DevLog.write("folders from the run: \(self.runner(for: id).folderRuns.count) of \(j.sources.filter { !$0.skip }.count)")
+            self.saveFolders()
             // A disconnected drive or a run with nothing copied because every source failed is not a
             // backup done: its schedule tries again. A Stop is a choice, and counts.
             if !(state.hasSuffix("disconnected") || self.runner(for: id).allFailed) { j.lastRun = Date() }
@@ -339,7 +363,7 @@ final class JobStore {
             }
             // Only a backup that ran to its end: a stopped one counted only the sources it finished
             // ("Last backup: …, Zero KB" after a Stop).
-            if let done = self.runner(for: id).finished { j.lastStart = done.start; j.lastSkipped = done.skipped; j.lastBytes = total; j.lastGood = j.lastRun }
+            if self.runner(for: id).finished != nil { j.lastBytes = total; j.lastGood = j.lastRun }
             self.update(j)
         }
     }
@@ -359,7 +383,11 @@ final class JobStore {
     }
 
     /// Where the app keeps its own files (jobs, updates): the room's _devdata in a dev build.
+    /// The one place Archivist keeps its files (jobs, folder records, drive memory). The
+    /// environment's ARCHIVIST_DATA_DIR points a release build at a test folder, so the update
+    /// path is tested without touching anyone's real data.
     static var dataDirectory: URL {
+        if let p = ProcessInfo.processInfo.environment["ARCHIVIST_DATA_DIR"] { return URL(fileURLWithPath: p) }
         #if DEBUG
         return URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("_devdata/app")
         #else
@@ -368,22 +396,46 @@ final class JobStore {
     }
 
     init() {
-        #if DEBUG
-        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("_devdata/app")
-        #else
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Archivist")
-        #endif
+        let dir = JobStore.dataDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         file = dir.appendingPathComponent("jobs.json")
-        surveysFile = dir.appendingPathComponent("surveys.json")
-        // The last counts, at once: a reopened app shows what it knew and rechecks quietly, never
-        // counting a big tree from zero before anything shows (Helios, 2026-11-28).
-        if let data = try? Data(contentsOf: surveysFile), let saved = try? JSONDecoder().decode([String: Survey].self, from: data) {
-            for (k, v) in saved { if let id = UUID(uuidString: k) { surveys[id] = v } }
+        foldersFile = dir.appendingPathComponent("folders.json")
+        // Every folder's record, at once: a reopened app shows what it knew and rechecks quietly,
+        // never counting a big tree from zero before anything shows (Helios, 2026-11-28).
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        if let data = try? Data(contentsOf: foldersFile), let saved = try? dec.decode([String: FolderState].self, from: data) {
+            for (k, v) in saved { if let id = UUID(uuidString: k) { folders[id] = v } }
         }
         jobs = Self.read(file) ?? []
+        // Counts saved by 0.1.18–0.1.19 (surveys.json): carried into the folder records once, so
+        // the update does not count every folder from zero again.
+        let old = dir.appendingPathComponent("surveys.json")
+        if folders.isEmpty, let data = try? Data(contentsOf: old), let saved = try? JSONDecoder().decode([String: Survey].self, from: data) {
+            // And each folder's last run, from where 0.1.14–0.1.19 kept it in jobs.json.
+            struct OldJob: Decodable {
+                let id: UUID; let lastStart: Date?; let lastGood: Date?; let lastRun: Date?
+                let lastSkipped: [String: [String]]?; let lastInUse: [String: [String]]?; let lastProblems: [String: [String]]?
+            }
+            let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+            let oldJobs = (try? Data(contentsOf: file)).flatMap { try? dec.decode([OldJob].self, from: $0) } ?? []
+            for j in jobs {
+                let o = oldJobs.first { $0.id == j.id }
+                for s in j.sources {
+                    guard let v = saved[s.id.uuidString] else { continue }
+                    if let o, let start = o.lastStart, let end = o.lastGood ?? o.lastRun, v.compared {
+                        let k = s.id.uuidString
+                        ran(j, s, FolderRun(start: start, end: end, unreadable: o.lastSkipped?[k] ?? [], inUse: o.lastInUse?[k] ?? [],
+                                            problems: o.lastProblems?[k] ?? []), after: v)
+                    } else { walked(j, s, v) }
+                }
+            }
+            // Counted when that file was written, not now.
+            let when = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            for k in folders.keys where folders[k]?.run == nil { folders[k]?.compared = when }
+            saveFolders()
+            try? FileManager.default.removeItem(at: old)
+            DevLog.write("folders: \(folders.count) carried over from surveys.json")
+        }
         // Same folder, same look; same destination, same animal (unless picked by hand). Set once
         // and saved, so nothing changes from one launch to the next.
         var fixed = false
@@ -431,6 +483,7 @@ final class JobStore {
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         enc.dateEncodingStrategy = .iso8601
         if let data = try? enc.encode(jobs) { try? data.write(to: file, options: .atomic) }
+        Task { @MainActor in self.watchFolders() }   // a folder added or changed is watched at once
     }
 
     @discardableResult
@@ -450,8 +503,9 @@ final class JobStore {
     func remove(_ id: Job.ID) {
         runners[id]?.stop()
         walks[id]?.task.cancel()
-        walks[id] = nil; walkedKey[id] = nil; measuringJobs.remove(id); queued.removeAll { $0 == id }
-        for s in jobs.first(where: { $0.id == id })?.sources ?? [] { surveys[s.id] = nil; counted[s.id] = nil }
+        walks[id] = nil; walkedKey[id] = nil; measuringJobs.remove(id); changed.remove(id)
+        watchers[id]?.task.cancel(); watchers[id] = nil; queued.removeAll { $0 == id }
+        for s in jobs.first(where: { $0.id == id })?.sources ?? [] { folders[s.id] = nil; counted[s.id] = nil }
         jobs.removeAll { $0.id == id }
         scheduleWalks()
         save()
@@ -495,8 +549,9 @@ final class Runner {
     var currentSourceID: Source.ID?
     @ObservationIgnored var prune: (root: String, stamp: String)?   // the store tidies earlier versions after the run
     @ObservationIgnored var allFailed = false
-    @ObservationIgnored var sourceProblems: [String: [String]] = [:]   // per source id, for each folder's ⓘ
+
     @ObservationIgnored var listings: [Source.ID: (entries: [Entry], unreadable: [String])] = [:]
+    @ObservationIgnored var folderRuns: [Source.ID: (run: FolderRun, after: Survey)] = [:]   // the store records them
     var doneSources: Set<Source.ID> = []
     var plannedFiles = 0
     var plannedSmall = 0
@@ -594,8 +649,7 @@ final class Runner {
             var bytes: Int64 = 0, total: Int64 = 0
             var past: String?
             var problems: [String] = []
-            var skipped: [String: [String]] = [:]
-            var perSource: [String: [String]] = [:]
+            var folderResults: [Source.ID: (run: FolderRun, after: Survey)] = [:]
             var inUse = 0
             var stopped = false, failed = false, sourceGone = false
             // The destination drive gone (unplugged, asleep): stop, and say that once, not per file.
@@ -632,6 +686,7 @@ final class Runner {
                 engine.onProgress = { p in DispatchQueue.main.async { self.tick(p); if p.stage == .copying { Access.shared.answered([src, dst]) } } }
                 do {
                     DevLog.write("source start: \(source.name) (\(src)) -> \(dst)")
+                    let sourceStart = Date()
                     let r = try engine.run()
                     let mbs = r.seconds > 0 ? Double(r.bytes) / r.seconds / 1e6 : 0
                     DevLog.write(String(format: "source done: %@ [%@ %@ -> %@ %@, lanes %d/%d%@] copied %d (%@), unchanged %d, retired %d, %.1f s, %.1f MB/s, %.0f files/s, problems %d%@",
@@ -653,8 +708,16 @@ final class Runner {
                     past = job.pastRoot ?? past
                     problems += r.problems
                     if r.sourceGone { sourceGone = true; DevLog.write("source disconnected: \(source.name)") }
-                    if !r.failed.isEmpty { skipped[source.id.uuidString] = Array(r.failed.prefix(200)) }
-                    perSource[source.id.uuidString] = Array(r.problems.prefix(200))
+                    if !r.stopped && !r.sourceGone {   // the folder as this run left it: its record, at once
+                        var v = Survey()
+                        v.files = r.sourceFiles; v.bytes = r.sourceBytes
+                        v.toCopy = r.leftover.count; v.bytesToCopy = r.leftoverBytes
+                        v.smallToCopy = r.leftover.count; v.destinationExists = true; v.compared = true
+                        if r.leftover.count <= Survey.pendingLimit { v.pending = r.leftover }
+                        let run = FolderRun(start: sourceStart, end: Date(), unreadable: Array(r.failed.prefix(200)),
+                                            inUse: Array(r.inUse.prefix(200)), problems: Array(r.problems.prefix(200)))
+                        folderResults[source.id] = (run, v)
+                    }
                     inUse += r.inUse.count
                     stopped = r.stopped
                 } catch {
@@ -696,10 +759,10 @@ final class Runner {
                 }
                 ProcessInfo.processInfo.endActivity(awake)
                 self.prune = pruneNow
-                self.sourceProblems = perSource
+                self.folderRuns = folderResults
                 self.allFailed = everyFailed
                 self.problems = problems
-                self.finished = stopped || self.stopRequested || gone || failed ? nil : (self.started, skipped)
+                self.finished = stopped || self.stopRequested || gone || failed ? nil : self.started
                 self.running = false
                 self.stopping = false
                 self.engine = nil
@@ -731,7 +794,7 @@ final class Runner {
 
     private var started = Date()
     /// The last backup that ran to its end: when it started and what it could not read, for the source rows.
-    var finished: (start: Date, skipped: [String: [String]])?
+    var finished: Date?   // when the last backup that ran to its end started
 
     @ObservationIgnored private var debugLeft: TimeInterval?
     func debugAnchor(_ seconds: TimeInterval) { debugLeft = seconds; started = Date().addingTimeInterval(-160) } // snapshots

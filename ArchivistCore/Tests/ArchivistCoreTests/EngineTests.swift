@@ -964,4 +964,17 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(getxattr(dst + "/Icon\r", XATTR_RESOURCEFORK_NAME, nil, 0, 0, XATTR_NOFOLLOW), fork.count, "repaired")
         XCTAssertEqual(try backup(o).copied, 0, "and left alone once whole")
     }
+
+    /// A source folder that cannot be read is unknown to the window's check too, never "deleted":
+    /// the row said "small changes not backed up yet" forever for deletions no run would make.
+    func testTheSurveyTreatsAnUnreadableSourceFolderAsUnknown() throws {
+        write("open/a.txt", "a")
+        write("shut/b.txt", "b")
+        _ = try backup()
+        chmod(src + "/shut", 0)
+        defer { chmod(src + "/shut", 0o755) }
+        let v = try Survey.of(source: src, destination: dst)
+        XCTAssertEqual(v.toRetire, 0)
+        XCTAssertEqual(v.toCopy, 0)
+    }
 }

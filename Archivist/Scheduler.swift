@@ -21,8 +21,11 @@ enum Scheduler {
     @MainActor static func runDueInApp(_ store: JobStore) {
         let now = Date()
         for job in store.jobs {
-            let present = job.destination.flatMap { store.present[$0] } ?? false   // from the minute's look, off the main thread
-            let since = present ? (job.destinationSince ?? now) : nil
+            // The one presence check (the minute's look). Not looked at yet (the first tick at launch
+            // runs before the look ends): unknown, so nothing changes: a "when connected" backup
+            // must not fire at every launch because its drive seemed to vanish and come back.
+            guard let d = job.destination, let state = store.destinationStates[d] else { continue }
+            let since = state == .present ? (job.destinationSince ?? now) : nil
             if since != job.destinationSince, let i = store.jobs.firstIndex(where: { $0.id == job.id }) { store.jobs[i].destinationSince = since }
             guard job.ready, !store.runner(for: job.id).running,
                   job.schedule.isDue(now: now, lastRun: job.lastRun, destinationSince: since, setAt: job.scheduleSet) else { continue }

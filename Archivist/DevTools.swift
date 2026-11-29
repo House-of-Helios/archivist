@@ -12,7 +12,9 @@ enum DevLog {
         #if DEBUG
         let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("_devdata/app")
         #else
-        let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/Archivist")
+        // With a test data folder (ARCHIVIST_DATA_DIR) the log goes there too.
+        let dir = ProcessInfo.processInfo.environment["ARCHIVIST_DATA_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/Archivist")
         #endif
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let f = dir.appendingPathComponent(dir.lastPathComponent == "app" ? "dev.log" : "archivist.log")
@@ -144,6 +146,13 @@ enum DevControl {
             guard let j = job(cmd) else { return ["ok": false, "error": "no such job"] }
             store.runner(for: j.id).stop()
             return ["ok": true]
+        case "editSource":   // {"cmd":"editSource","job":"T","source":"name","skip":true,"skipJunk":false}
+            guard let j = job(cmd), let i = store.jobs.firstIndex(where: { $0.id == j.id }),
+                  let k = store.jobs[i].sources.firstIndex(where: { $0.name == cmd["source"] as? String }) else { return ["ok": false, "error": "no such source"] }
+            if let v = cmd["skip"] as? Bool { store.jobs[i].sources[k].skip = v }
+            if let v = cmd["skipJunk"] as? Bool { store.jobs[i].sources[k].skipJunk = v }
+            store.save()
+            return ["ok": true]
         case "remove":
             guard let j = job(cmd) else { return ["ok": false, "error": "no such job"] }
             store.remove(j.id)
@@ -175,6 +184,7 @@ enum DevControl {
             // Each source row as the window reads it: size, what is still to copy, and whether what is
             // left is only live or unreadable files (shown "up to date" with an info dot).
             d["walking"] = store.walks[j.id] != nil
+            d["changed"] = store.changed.contains(j.id)
             d["needed"] = JobView(storeOverride: store, jobID: j.id).needed
             if let dest = j.destination { d["destinationKnown"] = store.drives[dest] != nil && store.spaces[dest] != nil }
             d["rows"] = j.sources.map { s -> [String: Any] in
@@ -184,7 +194,10 @@ enum DevControl {
                     row["compared"] = v.compared; row["pending"] = v.pending.count
                 }
                 if let n = store.counted[s.id] { row["counting"] = n }
-                if let q = SourceRow.settled(job: j, source: s, survey: store.surveys[s.id]) { row["settled"] = ["live": q.live.count, "unreadable": q.unreadable.count] }
+                let f = store.folder(j, s)
+                row["settled"] = f.settled; row["info"] = f.groups.map(\.sentence)
+                if let t = f.checked { row["checkedAgo"] = Int(Date().timeIntervalSince(t)) }
+                row["words"] = SourceRow.words(j, s, store: store)
                 return row
             }
             if let r, r.running, let o {

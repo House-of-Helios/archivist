@@ -101,6 +101,12 @@ public struct Report: Sendable {
     public var problems: [String] = []
     public var failed: [String] = []      // relative paths of files that could not be copied (the window shows them apart)
     public var inUse: [String] = []       // changing all through the run (logs, databases): copied next time, not a problem
+    /// After a run that ended cleanly: the source's file count, and the files it left for next time
+    /// (failed, in use) with their dates and bytes, so the window can show the folder's state at
+    /// once instead of walking the whole tree again to learn what the run already knew.
+    public var sourceFiles = 0
+    public var leftover: [String: Double] = [:]
+    public var leftoverBytes: Int64 = 0
     public var seconds = 0.0
     public var pastFolder: String?
     public var stopped = false
@@ -479,6 +485,14 @@ public final class Engine {
         report.seconds = Date().timeIntervalSince(start)
         report.stopped = isStopped
         if !isStopped && !sourceGone { unlink(dirtyMark) }   // every suspect file was copied again
+        report.sourceFiles = srcEntries.reduce(0) { $0 + ($1.kind == .file ? 1 : 0) }
+        let byPath = Dictionary(srcEntries.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        for p in failed { if let e = byPath[p] { report.leftover[p] = e.mtime; report.leftoverBytes += e.size } }
+        for p in inUse {   // its date now, not as listed: it changed while the run went on
+            var st = stat()
+            let now = lstat(source + "/" + p, &st) == 0 ? Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9 : Date().timeIntervalSince1970
+            report.leftover[p] = now; report.leftoverBytes += byPath[p]?.size ?? 0
+        }
         report.pastFolder = retired > 0 ? pastFolder : nil
         return report
     }
@@ -1166,6 +1180,7 @@ public struct Survey: Sendable, Codable {
         src.shouldPause = pause
         src.onCount = onCount
         let (entries, _) = try src.scan(source)
+        let unreadable = src.unreadable
         if stop?() == true { throw CancellationError() }
         for e in entries where e.kind == .file { s.files += 1; s.bytes += e.size }
         if let onSize { var size = s; size.compared = false; onSize(size) }
@@ -1191,7 +1206,9 @@ public struct Survey: Sendable, Codable {
         let (dEntries, _) = try dst.scan(destination)
         if stop?() == true { throw CancellationError() }
         let window = (try? Drive.of(path: source).mtimeWindow(with: Drive.of(path: destination))) ?? 1
-        let c = Compare.changes(source: entries, destination: dEntries, mtimeWindow: window)
+        // A source folder that could not be read is unknown, not gone, as in the run (without this
+        // the row showed "small changes not backed up yet" for good: deletions it would never make).
+        let c = Compare.changes(source: entries, destination: dEntries, mtimeWindow: window, unreadable: unreadable)
         s.toCopy = c.copy.count
         s.bytesToCopy = c.bytes
         s.toRetire = c.retire.count
