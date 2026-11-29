@@ -198,6 +198,7 @@ enum DevControl {
                 row["current"] = f.current; row["info"] = f.groups.map(\.sentence)
                 if let t = f.checked { row["checkedAgo"] = Int(Date().timeIntervalSince(t)) }
                 row["words"] = SourceRow.words(j, s, store: store)
+                row["drive"] = store.drives[s.readPath]?.kind.rawValue ?? "unknown yet"   // the globe reads this
                 return row
             }
             if let r, r.running, let o {

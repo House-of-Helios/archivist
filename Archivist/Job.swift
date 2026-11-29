@@ -207,14 +207,23 @@ final class JobStore {
     /// its last finished walk saw: they outlive a tab switch.
     var walks: [Job.ID: (key: String, token: UUID, task: Task<Void, Never>)] = [:]
 
-    /// Every backup's destination drive and room, looked up at launch and once a minute, for
+    /// Every backup's drives, looked up at launch, once a minute and when a backup is saved, for
     /// every tab at once: a tab never waits for its own first look (Helios, 2026-11-28, twice).
-    @MainActor func lookUpDestinations() {
+    /// Destinations: drive and room. Sources: their drive, for the network globe and a drive's
+    /// own picture (0.1.20 looked them up only while counting, so saved counts lost the globe).
+    @MainActor func lookUpDrives() {
         for d in Set(jobs.compactMap(\.destination)) where !lookingUp.contains(d) {
-            lookingUp.insert(d)   // one look per destination at a time: a hung share must not pile them up
+            lookingUp.insert(d)   // one look per place at a time: a hung share must not pile them up
             Task { @MainActor in
                 defer { self.lookingUp.remove(d) }
                 await self.lookUp(d)
+            }
+        }
+        for p in Set(jobs.flatMap { $0.sources.map(\.readPath) }) where drives[p] == nil && !lookingUp.contains(p) {
+            lookingUp.insert(p)
+            Task { @MainActor in
+                defer { self.lookingUp.remove(p) }
+                if let d = await Task.detached(operation: { try? Drive.of(path: p) }).value { self.drives[p] = d }
             }
         }
     }
@@ -275,7 +284,7 @@ final class JobStore {
         clock = Task { @MainActor in
             while !Task.isCancelled {
                 self.watchFolders()
-                self.lookUpDestinations()
+                self.lookUpDrives()
                 Scheduler.runDueInApp(self)
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
             }
@@ -330,12 +339,16 @@ final class JobStore {
         // done and current ones really hold, so a source bigger than its survey moves nothing back.
         runner(for: id).plan = Dictionary(uniqueKeysWithValues: job.sources.filter { !$0.skip }.compactMap { s in
             surveys[s.id].flatMap { $0.compared ? (s.id, (files: $0.toCopy, bytes: $0.bytesToCopy)) : nil } })
-        runner(for: id).looks = Dictionary(uniqueKeysWithValues: job.sources.filter { !$0.skip }.compactMap { s in surveys[s.id].map { (s.id, $0.files) } })
         // A listing at most 10 minutes old with the same rules, and only when nothing is deleted at
         // the destination: a stale list can then only archive a file that appeared since.
         runner(for: id).listings = job.keepDeleted ? job.sources.reduce(into: [:]) { out, s in
             if let l = listings[s.id], Date().timeIntervalSince(l.at) < 600, l.rules == JobStore.rules(job, s) { out[s.id] = (l.entries, l.unreadable) }
         } : [:]
+        // Both halves of comparing, the destination's from the comparison; a source whose listing
+        // is handed over is not listed again, so only its destination half is work.
+        let handed = runner(for: id).listings
+        runner(for: id).looks = Dictionary(uniqueKeysWithValues: job.sources.filter { !$0.skip }.compactMap { s in surveys[s.id].map { v in
+            (s.id, (handed[s.id] == nil ? v.files : 0) + (v.compared && v.destinationExists ? max(0, v.files - v.toCopy) : 0)) } })
         runner(for: id).start(ordered, planned: planned) { [weak self] summary, state, past, total in
             guard let self else { return }
             defer {   // the next backup waiting for this drive; counting resumes when none runs
@@ -484,7 +497,7 @@ final class JobStore {
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         enc.dateEncodingStrategy = .iso8601
         if let data = try? enc.encode(jobs) { try? data.write(to: file, options: .atomic) }
-        Task { @MainActor in self.watchFolders() }   // a folder added or changed is watched at once
+        Task { @MainActor in self.watchFolders(); self.lookUpDrives() }   // a folder added or changed is watched and looked up at once
     }
 
     @discardableResult
@@ -563,8 +576,9 @@ final class Runner {
     var plannedBytes: Int64 = 0
     var doneBytes: Int64 = 0
     @ObservationIgnored var plan: [Source.ID: (files: Int, bytes: Int64)] = [:]
-    /// Every file in each source: a backup compares each one, copied or not (a run with nothing
-    /// to copy sat at 0% for two minutes while it compared 109,000 files over WiFi).
+    /// Files each source's comparing looks at: every file in the source, then those already at
+    /// the destination, copied or not (a run with nothing to copy sat at 0% for two minutes while
+    /// it compared 109,000 files over WiFi, then at 100% while it read the destination).
     @ObservationIgnored var looks: [Source.ID: Int] = [:]
     @ObservationIgnored private var order: [Source.ID] = []
     /// Across every source: (files, bytes) done and in total. The total is what the finished
@@ -711,7 +725,7 @@ final class Runner {
                     }
                     copied += r.copied; unchanged += r.unchanged; retired += r.retired; bytes += r.bytes
                     total += r.sourceBytes   // counted by the run itself (a second scan per source cost ~0.5 s)
-                    lookedFiles += r.sourceFiles
+                    lookedFiles += r.destinationFiles + (opts.sourceListing == nil ? r.sourceFiles : 0)   // a handed-over listing was not looked at
                     past = job.pastRoot ?? past
                     problems += r.problems
                     if r.sourceGone { sourceGone = true; DevLog.write("source disconnected: \(source.name)") }
@@ -862,7 +876,7 @@ final class Runner {
             let n = looks[id] ?? 0
             total += n
             if doneSources.contains(id) { done += n }
-            else if id == currentSourceID { done += progress.stage == .looking ? min(progress.looked, n) : n }
+            else if id == currentSourceID { done += progress.stage == .looking ? min(progress.looked + progress.lookedDestination, n) : n }
         }
         return (done, total)
     }
@@ -875,7 +889,7 @@ final class Runner {
     var sourceFraction: Double {
         let p = progress, id = currentSourceID
         let look = Double(id.flatMap { looks[$0] } ?? 0) * perLook
-        let lookDone = p.stage == .looking ? min(Double(p.looked) * perLook, look) : look
+        let lookDone = p.stage == .looking ? min(Double(p.looked + p.lookedDestination) * perLook, look) : look
         let copy = p.stage == .looking ? id.flatMap { plan[$0] }.map { work(files: $0.files, bytes: $0.bytes) } ?? 0 : work(files: p.filesTotal, bytes: p.bytesTotal)
         let total = look + copy
         return total > 0 ? min(1, (lookDone + work(files: p.filesDone, bytes: p.bytesDone + p.inFlight)) / total) : 0

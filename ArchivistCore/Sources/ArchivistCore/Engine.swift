@@ -80,6 +80,7 @@ public struct Progress: Sendable {
     public var stage: Stage = .looking
     public var filesDone = 0, filesTotal = 0
     public var looked = 0                 // files found so far while the source is listed (stage .looking)
+    public var lookedDestination = 0      // then the same at the destination: comparing has both halves
     public var bytesDone: Int64 = 0, bytesTotal: Int64 = 0
     /// The two kinds of work, apart: small files cost time per file, big files time per byte.
     public var smallDone = 0, smallTotal = 0
@@ -105,6 +106,7 @@ public struct Report: Sendable {
     /// (failed, in use) with their dates and bytes, so the window can show the folder's state at
     /// once instead of walking the whole tree again to learn what the run already knew.
     public var sourceFiles = 0
+    public var destinationFiles = 0       // files the destination held when compared (with sourceFiles: what was looked at)
     public var leftover: [String: Double] = [:]
     public var leftoverBytes: Int64 = 0
     public var seconds = 0.0
@@ -233,6 +235,10 @@ public final class Engine {
             self.onProgress?(p)
         }
         dstScanner.shouldStop = srcScanner.shouldStop
+        dstScanner.onCount = { [unowned self] n in
+            self.lock.lock(); self.progress.lookedDestination = n; let p = self.progress; self.lock.unlock()
+            self.onProgress?(p)
+        }
         var srcEntries: [Entry], srcProblems: [String], srcUnreadable: [String]
         if let given = options.sourceListing {
             srcEntries = given.entries; srcProblems = []; srcUnreadable = given.unreadable
@@ -251,6 +257,7 @@ public final class Engine {
             } else { dstScanner.skipRootNames.insert(name) }
         }
         var (dstEntries, dstProblems) = FileManager.default.fileExists(atPath: destination) ? try dstScanner.scan(destination) : ([], [])
+        let dstFileCount = dstEntries.reduce(0) { $0 + ($1.kind == .file ? 1 : 0) }
         problems += srcProblems
         problems += dstProblems
         // Stopped while scanning: a half scan must never decide what is gone. Nothing was written.
@@ -486,6 +493,7 @@ public final class Engine {
         report.stopped = isStopped
         if !isStopped && !sourceGone { unlink(dirtyMark) }   // every suspect file was copied again
         report.sourceFiles = srcEntries.reduce(0) { $0 + ($1.kind == .file ? 1 : 0) }
+        report.destinationFiles = dstFileCount
         let byPath = Dictionary(srcEntries.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
         for p in failed { if let e = byPath[p] { report.leftover[p] = e.mtime; report.leftoverBytes += e.size } }
         for p in inUse {   // its date now, not as listed: it changed while the run went on

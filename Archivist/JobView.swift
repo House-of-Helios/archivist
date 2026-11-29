@@ -154,21 +154,7 @@ struct JobView: View {
         await lookForSources()
         guard !runner.running else { return }   // a backup under way walks the trees itself
         Access.shared.touch(j.sources.map(\.readPath) + [j.destination].compactMap { $0 })   // any permission popup shows now, not after Start
-        for p in j.sources.map(\.readPath) where drives[p] == nil {
-            if let d = await Task.detached(operation: { try? Drive.of(path: p) }).value { store.drives[p] = d }
-        }
-        // A run lock whose process is gone (or is this app, not copying now) = a backup that was cut off.
-        let me = getpid()
-        let busy = runner.running
-        store.interrupted[j.id] = await Task.detached { () -> Bool in
-            j.sources.contains { s in
-                // The lock's first line is the pid (the second names the Mac that wrote it).
-                guard let t = j.target(for: s),
-                      let text = try? String(contentsOfFile: t + "/.archivist/run.lock", encoding: .utf8),
-                      let pid = text.split(separator: "\n").first.flatMap({ Int32($0.trimmingCharacters(in: .whitespaces)) }) else { return false }
-                return pid == me ? !busy : kill(pid, 0) != 0 && errno != EPERM
-            }
-        }.value
+        await lookForCutOff()
         // One walk per source: its size shows as soon as the source is walked, then the
         // comparison with the destination. An edit or Start cancels the walk (kick), so walks
         // never stack, and a backup started now walks the tree once, itself.
@@ -234,6 +220,22 @@ struct JobView: View {
 
     /// Is each source folder still there? One look each, no count: a folder moved away since its
     /// last count says "Folder not found", never its old status.
+    /// A run lock whose process is gone (or is this app, not copying now) = a backup that was cut
+    /// off. Looked for on open and tab switch, counted or not (0.1.20 looked only while counting).
+    func lookForCutOff() async {
+        let j = job, me = getpid()
+        let busy = runner.running
+        store.interrupted[j.id] = await Task.detached { () -> Bool in
+            j.sources.contains { s in
+                // The lock's first line is the pid (the second names the Mac that wrote it).
+                guard let t = j.target(for: s),
+                      let text = try? String(contentsOfFile: t + "/.archivist/run.lock", encoding: .utf8),
+                      let pid = text.split(separator: "\n").first.flatMap({ Int32($0.trimmingCharacters(in: .whitespaces)) }) else { return false }
+                return pid == me ? !busy : kill(pid, 0) != 0 && errno != EPERM
+            }
+        }.value
+    }
+
     func lookForSources() async {
         for s in job.sources {
             let path = s.readPath
@@ -249,7 +251,7 @@ struct JobView: View {
         let key = refreshKey, id = job.id, store = store
         let known = job.sources.allSatisfy { s in store.survey(job, s).map { s.skip || ($0.compared && !store.stale(job, s)) } ?? false }
         if resume, store.walks[id]?.key == key || store.walkedKey[id] == key || known {
-            Task { await refreshDestination(); await lookForSources() }   // no count: the destination and the folders, looked at again
+            Task { await refreshDestination(); await lookForSources(); await lookForCutOff() }   // no count: the destination, the folders and any cut-off run, looked at again
             return
         }
         store.walks[id]?.task.cancel()
