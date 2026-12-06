@@ -62,6 +62,7 @@ public enum Past {
     /// was wrong stamped it "2020" and the same run pruned what it had just archived).
     public static func prune(_ root: String, keepDays: Int?, minFree: Int64, now: Date = Date(), protect: Set<String> = [],
                              freeSpace: (String) -> Int64 = Past.free) -> [String] {
+        let root = Engine.resolvedAbove(root)   // folders above it may be links; it and below may not (Guard)
         let dated = (try? FileManager.default.contentsOfDirectory(atPath: root))?
             .compactMap { n in stampFormat.date(from: n).map { (n, $0) } }
             .sorted { $0.1 < $1.1 } ?? []
@@ -69,7 +70,7 @@ public enum Past {
         var candidates = Array(dated.dropLast()).filter { !protect.contains($0.0) }   // never the newest, never this run's
         var removed: [String] = []
         func drop(_ name: String) {
-            if (try? FileManager.default.removeItem(atPath: root + "/" + name)) != nil { removed.append(name) }
+            if Guard.removeTree(root + "/" + name) == 0 { removed.append(name) }   // never through a link (Guard)
         }
         if let days = keepDays {
             let cutoff = now.addingTimeInterval(-Double(days) * 86_400)

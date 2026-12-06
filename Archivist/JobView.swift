@@ -538,6 +538,12 @@ struct DropHint: View {
 
 struct DestinationPane: View {
     let view: JobView
+
+    /// "Schedule: Daily at 14:00", and why it waits when its time has come on battery.
+    private func scheduleWords(_ job: Job) -> String {
+        let why = view.store.waitingForPower[job.id].map { ", " + $0 } ?? ""
+        return "Schedule: " + job.schedule.short + why
+    }
     @State private var over = false
     @State private var height: CGFloat = 600
     private var compact: Bool { height < 380 }   // a short window: smaller picture, no drive-kind line, tighter gaps
@@ -613,7 +619,7 @@ struct DestinationPane: View {
                 Button { NotificationCenter.default.post(name: .showSettings, object: nil) } label: {
                     HStack(spacing: 5) {
                         Emoji(name: "spiral_calendar", size: 13)
-                        Text("Schedule: " + job.schedule.short)
+                        Text(scheduleWords(job))
                             .font(Typeface.text(12)).foregroundStyle(Palette.soft).lineLimit(1)
                     }
                 }
@@ -1233,6 +1239,10 @@ struct ScheduleChooser: View {
                         time(h, m) { nh, nm in .weekly(weekday: d, hour: nh, minute: nm) }
                     }
                 }.padding(.leading, 22)
+            }
+            if s != .byHand {
+                Toggle("Run on battery", isOn: Binding(get: { view.job.onBattery }, set: { v in view.edit { $0.onBattery = v } }))
+                    .padding(.top, 6)
             }
         }
         .font(Typeface.text(13))

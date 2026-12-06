@@ -4,8 +4,8 @@ One road: GitHub. `NOTES="what changed" bash tools/release.sh` builds Release, z
 signs "<version>\n<sha256>" with the Ed25519 key in the Archivist's signing keychain (_devdata/signing) ("Archivist
 release signing"), checks that signature against the public key in `ReleaseFeed.swift`,
 pushes and tags, and publishes `Archivist.zip` + `appcast.json` as a GitHub release of
-`House-of-Helios/archivist`. Installed apps read the latest release's feed through Tor
-on launch and then every hour, and install only a zip whose hash matches and whose
+`House-of-Helios/archivist`. Installed apps read the latest release's feed over plain HTTPS
+when the window opens and then every 15 minutes while it is open, and install only a zip whose hash matches and whose
 signature verifies. While the repo is private, apps can't read it and say so.
 
 The Dev app (bundle id ending `.dev`) never checks for updates.

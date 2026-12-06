@@ -95,6 +95,7 @@ struct MenuBarMenu: View {
     private func state(_ job: Job) -> String {
         if let r = store.runners[job.id], r.running { return "backing up  ·  \(Int(r.steadyFraction(at: Date()) * 100))%" }
         if store.queued.contains(job.id) { return "waiting its turn" }
+        if let why = store.waitingForPower[job.id] { return why }
         return job.schedule == .byHand ? "Manually" : job.schedule.short
     }
 }

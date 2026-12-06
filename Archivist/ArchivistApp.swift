@@ -278,7 +278,7 @@ struct AppearanceChoice: ViewModifier {
     }
 }
 
-/// The update road: checks GitHub at launch (retrying while offline), then hourly; a
+/// The update road: checks GitHub when the window opens (retrying while offline), then every 15 minutes while it is open; a
 /// newer signed build is fetched and staged quietly; the green pill offers it, and turns into
 /// "Installing… N%" once pressed.
 struct UpdatePill: View {

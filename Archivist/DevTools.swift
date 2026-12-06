@@ -122,7 +122,7 @@ enum DevControl {
             return ["ok": true]
         case "background":   // {"cmd":"background"}: what closing left behind
             if let on = cmd["login"] as? Bool { LoginItem.set(on) }   // {"cmd":"background","login":true}
-            return ["ok": true, "menuShown": Background.shared.menuShown, "icon": MenuBarLabel.icon.isValid,
+            return ["ok": true, "menuShown": Background.shared.menuShown, "icon": MenuBarLabel.icon.isValid, "power": Power.holdBack ?? "on power", "waiting": store.waitingForPower.count,
                     // what the menu bar really draws: the status item's button
                     "statusItem": NSApp.windows.filter { String(describing: type(of: $0)).contains("StatusBar") }
                         .compactMap { ($0.contentView as? NSButton) ?? $0.contentView?.subviews.compactMap { $0 as? NSButton }.first }

@@ -159,7 +159,15 @@ public final class Engine {
         // the source (or the reverse) for what it is.
         self.source = Engine.resolved(URL(fileURLWithPath: source).standardizedFileURL.path)
         self.destination = Engine.resolved(URL(fileURLWithPath: destination).standardizedFileURL.path)
+        var options = options
+        options.pastRoot = options.pastRoot.map(Engine.resolvedAbove)   // folders above it may be links; it and below may not (Guard)
         self.options = options
+    }
+
+    /// The folder that holds `path` resolved, its own name kept: a link at `path` itself stays a
+    /// link, and the guard refuses it (an earlier-versions folder swapped for a link before a run).
+    static func resolvedAbove(_ path: String) -> String {
+        resolved((path as NSString).deletingLastPathComponent) + "/" + (path as NSString).lastPathComponent
     }
 
     /// The real path, links followed; for a path not there yet, its nearest existing parent's
@@ -209,7 +217,10 @@ public final class Engine {
             if let text = try? String(contentsOfFile: dirtyMark, encoding: .utf8), let t = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 deadRunStarted = min(deadRunStarted ?? t, t)
             }
-            if let t = deadRunStarted { try? "\(t)\n".write(toFile: dirtyMark, atomically: true, encoding: .utf8) }
+            if let t = deadRunStarted {
+                let fd = Guard.open(dirtyMark, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+                if fd >= 0 { _ = "\(t)\n".withCString { write(fd, $0, strlen($0)) }; close(fd) }
+            }
         }
 
         // Scans. AppleDouble `._` twins on FAT-family drives belong to macOS, not the person.
@@ -282,7 +293,7 @@ public final class Engine {
         func isTemp(_ path: String) -> Bool {
             (path as NSString).lastPathComponent.range(of: "^\\" + Names.tempPrefix + "[0-9A-F]{8}$", options: .regularExpression) != nil
         }
-        if !options.dryRun { for e in dstEntries where isTemp(e.path) { unlink(destination + "/" + e.path) } }
+        if !options.dryRun { for e in dstEntries where isTemp(e.path) { Guard.unlink(destination + "/" + e.path) } }
         if let since = deadRunStarted {   // a run died mid-way: its files are suspect until copied again
             for e in dstEntries where e.kind == .file {
                 var st = stat()
@@ -358,13 +369,14 @@ public final class Engine {
         for path in changes.retire where !isStopped { retire(path, gone: !inSource.contains(path)) }
         // Never write through something that is not a real folder (a symlink, a file): a refused
         // folder takes everything under it out of the run.
-        // shortcut: paths are still joined as strings, so a symlink swapped in *after* this check could be followed; move to openat/mkdirat/renameat on an O_NOFOLLOW destination fd in stage 2c.
+        // A folder swapped for a link after this check: every write below goes through Guard and
+        // fails rather than follow it.
         var refused: [String] = []
         func underRefused(_ path: String) -> Bool { refused.contains { path == $0 || path.hasPrefix($0 + "/") } }
         for d in changes.makeDirs where !underRefused(d.path) {
             let p = destination + "/" + d.path
             allowWriting((p as NSString).deletingLastPathComponent)
-            if mkdir(p, 0o700) != 0 {
+            if Guard.mkdir(p, 0o700) != 0 {
                 var st = stat()
                 if errno == ENOSPC { note(ArchivistError.refused("The destination is full; stopped.")); stop(); break }
                 if errno != EEXIST || lstat(p, &st) != 0 || st.st_mode & S_IFMT != S_IFDIR {
@@ -466,7 +478,7 @@ public final class Engine {
                     nextDir.lock(); let i = dirIndex; dirIndex += 1; nextDir.unlock()
                     guard i < dirs.count else { return }
                     let s = self.source + "/" + dirs[i].path, t = self.destination + "/" + dirs[i].path
-                    if copyfile(s, t, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW)) != 0 {
+                    if Guard.copyMetadata(from: s, to: t, COPYFILE_METADATA) != 0 {
                         self.note(ArchivistError.io("copyfile metadata", t, errno))
                     }
                 }
@@ -476,7 +488,7 @@ public final class Engine {
         // custom icon" flag (the backed-up HouseOfHelios folder lost its icon). Not for a whole
         // drive: a volume's root is no folder to copy.
         if !isStopped && source != src.mountPoint,
-           copyfile(source, destination, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW)) != 0 {
+           Guard.copyMetadata(from: source, to: destination, COPYFILE_METADATA) != 0 {
             note(ArchivistError.io("copyfile metadata", destination, errno))
         }
         // The lock goes once this returns: what it guarded must be on the disk. A barrier is enough
@@ -491,7 +503,7 @@ public final class Engine {
         report.inUse = inUse
         report.seconds = Date().timeIntervalSince(start)
         report.stopped = isStopped
-        if !isStopped && !sourceGone { unlink(dirtyMark) }   // every suspect file was copied again
+        if !isStopped && !sourceGone { Guard.unlink(dirtyMark) }   // every suspect file was copied again
         report.sourceFiles = srcEntries.reduce(0) { $0 + ($1.kind == .file ? 1 : 0) }
         report.destinationFiles = dstFileCount
         let byPath = Dictionary(srcEntries.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
@@ -580,7 +592,7 @@ public final class Engine {
         guard fstat(a, &st) == 0 else { return errno }
         // Created writable by its owner: an SMB server marks a file made read-only (git's objects)
         // read-only at once and refuses the writes. The real mode goes on last.
-        let b = open(t, O_WRONLY | O_CREAT | O_NOFOLLOW | (exclusive ? O_EXCL : O_TRUNC), (st.st_mode & 0o777) | S_IWUSR)
+        let b = Guard.open(t, O_WRONLY | O_CREAT | O_NOFOLLOW | (exclusive ? O_EXCL : O_TRUNC), (st.st_mode & 0o777) | S_IWUSR)
         guard b >= 0 else { return errno }
         created = true
         let r = fill(a, b, st)
@@ -657,7 +669,7 @@ public final class Engine {
                 let size = getxattr(s, name, nil, 0, 0, XATTR_NOFOLLOW)
                 var value = [UInt8](repeating: 0, count: max(size, 0))
                 if size < 0 || getxattr(s, name, &value, size, 0, XATTR_NOFOLLOW) != size
-                    || setxattr(t, name, value, size, 0, XATTR_NOFOLLOW) != 0 { failed.append(name) }
+                    || setxattr(t, name, value, size, 0, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY) != 0 { failed.append(name) }
             }
         }
         return failed
@@ -672,19 +684,19 @@ public final class Engine {
         let name = XATTR_RESOURCEFORK_NAME
         var why: [String] = []
         for piece in [64 << 10, 16 << 10, 4 << 10] {
-            removexattr(t, name, XATTR_NOFOLLOW)   // a failed try leaves part of a fork behind
+            removexattr(t, name, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY)   // a failed try leaves part of a fork behind
             var buf = [UInt8](repeating: 0, count: piece), pos: UInt32 = 0, ok = true
             while true {
                 let got = getxattr(s, name, &buf, piece, pos, XATTR_NOFOLLOW)
                 if got < 0 { why.append("read \(piece / 1024) KB at \(pos): \(String(cString: strerror(errno)))"); ok = false; break }
                 if got == 0 { break }   // a fork of exactly n pieces: nothing after the last
-                if setxattr(t, name, buf, got, pos, XATTR_NOFOLLOW) != 0 { why.append("write at \(pos): \(String(cString: strerror(errno)))"); ok = false; break }
+                if setxattr(t, name, buf, got, pos, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY) != 0 { why.append("write at \(pos): \(String(cString: strerror(errno)))"); ok = false; break }
                 if got < piece { break }
                 pos += UInt32(got)
             }
             if ok { return nil }
         }
-        removexattr(t, name, XATTR_NOFOLLOW)
+        removexattr(t, name, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY)
         let fd = open(s + "/..namedfork/rsrc", O_RDONLY)
         if fd >= 0 {
             var data = [UInt8](), buf = [UInt8](repeating: 0, count: 64 << 10), okRead = true
@@ -696,7 +708,7 @@ public final class Engine {
             }
             close(fd)
             if okRead {
-                if data.isEmpty || setxattr(t, name, data, data.count, 0, XATTR_NOFOLLOW) == 0 { return nil }
+                if data.isEmpty || setxattr(t, name, data, data.count, 0, XATTR_NOFOLLOW | XATTR_NOFOLLOW_ANY) == 0 { return nil }
                 why.append("write whole: \(String(cString: strerror(errno)))")
             }
         } else { why.append("stream open: \(String(cString: strerror(errno)))") }
@@ -787,15 +799,15 @@ public final class Engine {
                 if r != 0 { errno = r }
                 copyFailed = r != 0
             } else {
-                copyFailed = copyfile(s, temp, state, copyfile_flags_t(flags | (direct ? COPYFILE_EXCL : 0))) != 0
-                if copyFailed { let e0 = errno; created = !Engine.cannotRead(s, kind: e.kind); errno = e0 }   // refused before writing
+                // Always a new name (EXCL), written through a descriptor the guard opened (Guard).
+                copyFailed = Guard.copy(s, to: temp, kind: e.kind, state: state, flags: flags, created: &created) != 0
             }
             if copyFailed {
                 let err = errno
                 if direct && err == EEXIST { direct = false; continue }   // not ours: go the temp → rename way
                 // A direct write is at the file's own name: remove only what this call made, never
                 // a file already there (a case-insensitive drive's "a.txt" for a new "A.txt").
-                if !direct || created { unlink(temp) }
+                if !direct || created { Guard.unlink(temp) }
                 // A server that won't hand over a big attribute in one piece (a folder's custom
                 // icon: a 400 KB resource fork, over SMB from macOS 27): the data alone, then
                 // the attributes piece by piece.
@@ -823,10 +835,10 @@ public final class Engine {
             }
             // The file must not have changed while it was read (rclone's rule).
             var after = stat()
-            if lstat(s, &after) != 0 { unlink(temp); if !sourceVanished() { note(ArchivistError.io("lstat", s, errno)) }; return }
+            if lstat(s, &after) != 0 { Guard.unlink(temp); if !sourceVanished() { note(ArchivistError.io("lstat", s, errno)) }; return }
             let mtime = Double(after.st_mtimespec.tv_sec) + Double(after.st_mtimespec.tv_nsec) / 1e9
             if (e.kind == .file && after.st_size != e.size) || abs(mtime - e.mtime) > 0.000_001 {
-                unlink(temp)
+                Guard.unlink(temp)
                 if attempt == 4 {   // in use right now: once more at the end of the run, then the next backup
                     lock.lock(); let later = !retryingBusy; if later { busy.append(e) }; lock.unlock()
                     if !later { inUse.append(e.path) }   // still changing at the end: live, copied next backup
@@ -835,15 +847,15 @@ public final class Engine {
             }
             // Lock flags off on the temp; restored after the rename with the ACL.
             let locked = after.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) != 0
-            if locked { lchflags(temp, 0) }
+            if locked { Guard.chflags(temp, 0) }
             // Read by the scan (a separate check cost a head move per file on a spinning disk); a
             // network scan skips it, so it is looked up here, for copied files only.
             let hasACL = sourceACLsScanned ? e.hasACL : TreeScanner.hasACL(s)
             // Until its ACL is on, a file whose ACL limits access stays private to the owner.
-            if hasACL { lchmod(temp, 0o600) }
+            if hasACL { Guard.chmod(temp, 0o600) }
             // One open file per batch carries the write barrier; opening every temp again cost a
             // step per file.
-            let fd = e.kind == .symlink || batch.files.contains(where: { $0.fd >= 0 }) ? -1 : open(temp, O_RDONLY)
+            let fd = e.kind == .symlink || batch.files.contains(where: { $0.fd >= 0 }) ? -1 : Guard.open(temp, O_RDONLY)
             // copyfile and clonefile drop setuid/setgid (clonefile(2), round-trip test): put them back.
             let special = after.st_mode & (S_ISUID | S_ISGID | S_ISVTX) != 0
             batch.files.append((e, temp, fd, locked || hasACL || special))
@@ -885,24 +897,23 @@ public final class Engine {
             if f.fd >= 0 { close(f.fd) }
             let target = destination + "/" + f.entry.path
             var st = stat()
-            if f.temp != target, lstat(target, &st) == 0 && options.keepChanged && !suspect.contains(f.entry.path) && !retire(f.entry.path, gone: false) {   // off: the rename replaces it
-                unlink(f.temp)   // the old version could not be archived: it stays, this copy waits for the next run
+            if f.temp != target, Guard.lstat(target, &st) == 0 && options.keepChanged && !suspect.contains(f.entry.path) && !retire(f.entry.path, gone: false) {   // off: the rename replaces it
+                Guard.unlink(f.temp)   // the old version could not be archived: it stays, this copy waits for the next run
                 continue
             }
-            if f.temp != target, rename(f.temp, target) != 0 {
+            if f.temp != target, Guard.rename(f.temp, target) != 0 {
                 note(ArchivistError.io("rename", target, errno))
-                unlink(f.temp)
+                Guard.unlink(f.temp)
                 continue
             }
-            if f.finish, copyfile(source + "/" + f.entry.path, target, nil,
-                                  copyfile_flags_t(COPYFILE_ACL | COPYFILE_STAT | COPYFILE_NOFOLLOW)) != 0 {
+            if f.finish, Guard.copyMetadata(from: source + "/" + f.entry.path, to: target, COPYFILE_ACL | COPYFILE_STAT) != 0 {
                 note(ArchivistError.io("copy ACL and flags", target, errno))
-                lchmod(target, 0o600) // fail closed: never leave it wider than its ACL meant
+                Guard.chmod(target, 0o600) // fail closed: never leave it wider than its ACL meant
             }
             if f.finish {
                 var st = stat()
                 if lstat(source + "/" + f.entry.path, &st) == 0, st.st_mode & (S_ISUID | S_ISGID | S_ISVTX) != 0,
-                   lchmod(target, st.st_mode & 0o7777) != 0 {
+                   Guard.chmod(target, st.st_mode & 0o7777) != 0 {
                     note(ArchivistError.io("set special mode", target, errno))
                 }
             }
@@ -917,7 +928,7 @@ public final class Engine {
     private func link(_ e: Entry, to first: String) {
         let target = destination + "/" + e.path
         let temp = (target as NSString).deletingLastPathComponent + "/" + Names.tempPrefix + UUID().uuidString.prefix(8)
-        guard Darwin.link(destination + "/" + first, temp) == 0 else {
+        guard Guard.link(destination + "/" + first, temp) == 0 else {
             // exFAT, FAT and some shares can't hard-link: a plain copy keeps the file at least.
             var b = Batch()
             copyToTemp(e, cloneOK: false, into: &b)
@@ -925,8 +936,8 @@ public final class Engine {
             return
         }
         var st = stat()
-        if lstat(target, &st) == 0 && options.keepChanged && !suspect.contains(e.path) && !retire(e.path, gone: false) { unlink(temp); return }
-        if rename(temp, target) != 0 { note(ArchivistError.io("rename", target, errno)); unlink(temp); return }
+        if Guard.lstat(target, &st) == 0 && options.keepChanged && !suspect.contains(e.path) && !retire(e.path, gone: false) { Guard.unlink(temp); return }
+        if Guard.rename(temp, target) != 0 { note(ArchivistError.io("rename", target, errno)); Guard.unlink(temp); return }
         lock.lock()
         copied += 1; progress.filesDone += 1; progress.bytesDone += e.size   // counted in the totals: counted when done
         if e.size < options.bigFile { progress.smallDone += 1 } else { progress.bigBytesDone += e.size }
@@ -949,9 +960,8 @@ public final class Engine {
     private func retire(_ path: String, gone: Bool) -> Bool {
         let from = destination + "/" + path
         if gone ? !options.keepDeleted : !options.keepChanged {
-            do { try FileManager.default.removeItem(atPath: from) } catch {
-                if (error as NSError).code != NSFileNoSuchFileError { note(error); return false }
-            }
+            let r = Guard.removeTree(from)   // never through a link: a swapped folder can't aim a delete outside
+            if r != 0 && r != ENOENT { note(ArchivistError.io("remove", from, r)); return false }
             return true
         }
         // The destination gone (unplugged): never build the archive's folders on whatever is
@@ -962,9 +972,9 @@ public final class Engine {
         var r = Engine.moveExclusive(from, to)
         if r == EPERM {   // locked (uchg) or append-only at the destination: unlock, move, lock again
             var st = stat()
-            if lstat(from, &st) == 0, st.st_flags != 0, lchflags(from, 0) == 0 {
+            if Guard.lstat(from, &st) == 0, st.st_flags != 0, Guard.chflags(from, 0) == 0 {
                 r = Engine.moveExclusive(from, to)
-                lchflags(r == 0 ? to : from, st.st_flags)
+                Guard.chflags(r == 0 ? to : from, st.st_flags)
             }
         }
         if r == EEXIST { r = Engine.moveExclusive(from, to + "~" + UUID().uuidString.prefix(8)) }
@@ -977,20 +987,20 @@ public final class Engine {
     /// Rename that never replaces what is at `to`; 0 or an errno. SMB refuses RENAME_EXCL
     /// (ENOTSUP, measured on a Mac share): there, a look first and a plain rename (the archive
     /// folder is this run's own, so nothing else writes into it meanwhile).
-    static func moveExclusive(_ from: String, _ to: String) -> Int32 {
-        if renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 { return 0 }
+    public static func moveExclusive(_ from: String, _ to: String) -> Int32 {
+        if Guard.rename(from, to, UInt32(RENAME_EXCL)) == 0 { return 0 }
         let e = errno
         guard e == ENOTSUP || e == EINVAL else { return e }
         var st = stat()
-        if lstat(to, &st) == 0 { return EEXIST }
-        return rename(from, to) == 0 ? 0 : errno
+        if Guard.lstat(to, &st) == 0 { return EEXIST }
+        return Guard.rename(from, to) == 0 ? 0 : errno
     }
 
     /// A folder copied from a read-only source arrives read-only too; the next run must still
     /// write inside it. Its real mode goes back on in the metadata pass at the end.
     private func allowWriting(_ dir: String) {
         var st = stat()
-        if lstat(dir, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, st.st_mode & S_IWUSR == 0 { chmod(dir, st.st_mode & 0o7777 | S_IWUSR) }
+        if Guard.lstat(dir, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, st.st_mode & S_IWUSR == 0 { Guard.chmod(dir, st.st_mode & 0o7777 | S_IWUSR) }
     }
 
     // MARK: helpers
@@ -1054,19 +1064,19 @@ public final class Engine {
             // The pid and host are written before the lock exists (a temp file linked into place), so
             // no other run ever reads an empty lock and takes it for a dead one.
             let temp = path + "." + UUID().uuidString.prefix(8)
-            let tfd = open(temp, O_CREAT | O_EXCL | O_RDWR, 0o644)
+            let tfd = Guard.open(temp, O_CREAT | O_EXCL | O_RDWR, 0o644)
             if tfd >= 0 {
                 let body = "\(getpid())\n\(Engine.machineName)\n"
                 _ = body.withCString { write(tfd, $0, strlen($0)) }
                 close(tfd)
             }
-            var linked = tfd >= 0 && Darwin.link(temp, path) == 0
+            var linked = tfd >= 0 && Guard.link(temp, path) == 0
             let linkErr = errno
-            unlink(temp)
-            var fd = linked ? open(path, O_RDWR) : -1
+            Guard.unlink(temp)
+            var fd = linked ? Guard.open(path, O_RDWR) : -1
             // No hard links here (SMB shares refuse them, measured): an exclusive create, written at once.
             if !linked && tfd >= 0 && linkErr != EEXIST {
-                fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0o644)
+                fd = Guard.open(path, O_CREAT | O_EXCL | O_RDWR, 0o644)
                 if fd >= 0 {
                     let body = "\(getpid())\n\(Engine.machineName)\n"
                     _ = body.withCString { write(fd, $0, strlen($0)) }
@@ -1097,7 +1107,7 @@ public final class Engine {
             // have reached the platter (no flush per file), so this run copies it again.
             var st = stat()
             if lstat(path, &st) == 0 { deadRunStarted = Double(st.st_birthtimespec.tv_sec) - 2 }
-            unlink(path)
+            Guard.unlink(path)
         }
         throw ArchivistError.io("lock", path, errno)
     }
@@ -1105,8 +1115,8 @@ public final class Engine {
     private func releaseRunLock(_ fd: Int32, _ stateDir: String) {
         close(fd)
         Self.heldLock.lock(); Self.held.remove(stateDir + "/run.lock"); Self.heldLock.unlock()
-        unlink(stateDir + "/run.lock")
-        rmdir(stateDir)   // only when empty: nothing else of Archivist's is kept there
+        Guard.unlink(stateDir + "/run.lock")
+        unlinkat(AT_FDCWD, stateDir, AT_REMOVEDIR | AT_SYMLINK_NOFOLLOW_ANY)   // only when empty: nothing else of Archivist's is kept there
     }
 
     private func barrierSync(_ fd: Int32) {
@@ -1117,9 +1127,7 @@ public final class Engine {
         if fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) } // some USB bridges refuse the full flush
     }
 
-    private func makeDirs(_ path: String) throws {
-        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-    }
+    private func makeDirs(_ path: String) throws { try Guard.makeDirs(path) }
 
     private func note(_ error: Error) {
         lock.lock(); problems.append("\(error)"); lock.unlock()

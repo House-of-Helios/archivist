@@ -89,6 +89,7 @@ struct Job: Codable, Identifiable, Hashable {
     var keepDays: Int? = 365                         // nil = keep by age forever
     var threads: Int?                                // copies at once; nil = Automatic (by the drives)
     var makeRoom = true                              // drive running low: oldest earlier versions go first
+    var onBattery = false                            // a scheduled run may start on battery or in Low Power Mode (Settings)
     /// One place for this backup's earlier versions.
     var pastRoot: String? { destination.map { $0 + "/" + Names.past } }
     var lastRun: Date?                               // when it last finished, by hand or by schedule
@@ -159,6 +160,7 @@ struct Job: Codable, Identifiable, Hashable {
         keepChanged = try c.decodeIfPresent(Bool.self, forKey: .keepChanged) ?? true
         keepDays = c.contains(.keepDays) ? try c.decodeIfPresent(Int.self, forKey: .keepDays) : 365
         makeRoom = try c.decodeIfPresent(Bool.self, forKey: .makeRoom) ?? true
+        onBattery = try c.decodeIfPresent(Bool.self, forKey: .onBattery) ?? false
         threads = try c.decodeIfPresent(Int.self, forKey: .threads)
         lastRun = try c.decodeIfPresent(Date.self, forKey: .lastRun)
         if lastGood == nil, lastBytes != nil { lastGood = lastRun }   // saved before lastGood: its last run had a size, so it finished
@@ -250,6 +252,9 @@ final class JobStore {
     var interrupted: [Job.ID: Bool] = [:]
     /// Backups waiting for another backup to the same drive to finish (one run per drive at a time).
     var queued: [Job.ID] = []
+    /// Backups whose scheduled time has come but wait for power, with the words for why.
+    /// One writer: Scheduler.runDueInApp, every minute.
+    var waitingForPower: [Job.ID: String] = [:]
 
     /// The minute clock: scheduled backups and the destinations' look. Owned here, not by the
     /// window, so closing the window (Archivist keeps running for its schedules) does not stop it.
@@ -666,7 +671,7 @@ final class Runner {
             if let d = job.destination, let root = job.pastRoot {   // earlier names (_Past, _Archive) -> _📚archive, once
                 for old in Names.legacyPasts where !FileManager.default.fileExists(atPath: root) && !job.sources.contains(where: { job.folderName(for: $0) == old }) {
                     let legacy = d + "/" + old
-                    if FileManager.default.fileExists(atPath: legacy) { try? FileManager.default.moveItem(atPath: legacy, toPath: root) }
+                    if FileManager.default.fileExists(atPath: legacy) { _ = Engine.moveExclusive(legacy, root) }   // never through a link, never over anything
                 }
             }
             var copied = 0, unchanged = 0, retired = 0, lookedFiles = 0
