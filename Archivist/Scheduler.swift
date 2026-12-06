@@ -27,7 +27,8 @@ enum Scheduler {
             guard let d = job.destination, let state = store.destinationStates[d] else { continue }
             let since = state == .present ? (job.destinationSince ?? now) : nil
             if since != job.destinationSince, let i = store.jobs.firstIndex(where: { $0.id == job.id }) { store.jobs[i].destinationSince = since }
-            guard job.ready, !store.runner(for: job.id).running,
+            // Already waiting its turn: the queue starts it, the clock need not ask again every minute.
+            guard job.ready, !store.runner(for: job.id).running, !store.queued.contains(job.id),
                   job.schedule.isDue(now: now, lastRun: job.lastRun, destinationSince: since, setAt: job.scheduleSet) else { continue }
             DevLog.write("schedule: starting \(job.title) (\(job.schedule.words))")
             store.start(job.id)

@@ -1224,13 +1224,18 @@ struct ScheduleChooser: View {
             }
             option("Once a week", on: { if case .weekly = s { return true }; return false }()) { .weekly(weekday: 2, hour: 14, minute: 0) }
             if case let .weekly(d, h, m) = s {
-                HStack(spacing: 6) {
-                    Text("on").foregroundStyle(Palette.soft)
-                    Picker("", selection: Binding(get: { d }, set: { v in view.edit { $0.schedule = .weekly(weekday: v, hour: h, minute: m) } })) {
-                        ForEach(1...7, id: \.self) { Text(Calendar.current.weekdaySymbols[$0 - 1]).tag($0) }
-                    }.labelsHidden().fixedSize()
-                    Text("at").foregroundStyle(Palette.soft)
-                    time(h, m) { nh, nm in .weekly(weekday: d, hour: nh, minute: nm) }
+                // day and time on their own lines: side by side they ran past the sheet's right edge
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("on").foregroundStyle(Palette.soft).frame(width: 16, alignment: .leading)
+                        Picker("", selection: Binding(get: { d }, set: { v in view.edit { $0.schedule = .weekly(weekday: v, hour: h, minute: m) } })) {
+                            ForEach(1...7, id: \.self) { Text(Calendar.current.shortWeekdaySymbols[$0 - 1]).tag($0) }
+                        }.labelsHidden().fixedSize()
+                    }
+                    HStack(spacing: 6) {
+                        Text("at").foregroundStyle(Palette.soft).frame(width: 16, alignment: .leading)
+                        time(h, m) { nh, nm in .weekly(weekday: d, hour: nh, minute: nm) }
+                    }
                 }.padding(.leading, 22)
             }
         }
