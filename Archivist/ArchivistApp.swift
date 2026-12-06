@@ -6,6 +6,7 @@ import SwiftUI
 struct ArchivistApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     @State private var store = AppDelegate.store
+    @State private var background = Background.shared
 
     init() {
         AppDelegate.neverRestoreWindows()
@@ -18,7 +19,8 @@ struct ArchivistApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Archivist") {
+        // One window (Window, not WindowGroup): the menu bar's Open and a second launch bring back this one.
+        Window("Archivist", id: "main") {
             RootView()
                 .environment(store)
                 .modifier(AppearanceChoice())
@@ -27,6 +29,12 @@ struct ArchivistApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 860, height: 417)   // opens at the smallest size: four sources; a dragged height is kept (frame autosave)
         .windowResizability(.contentSize)   // the window takes the content's limits: only taller or shorter
+
+        MenuBarExtra(isInserted: $background.menuShown) {
+            MenuBarMenu(store: store)
+        } label: {
+            MenuBarLabel(store: store)
+        }
     }
 }
 
@@ -66,7 +74,7 @@ struct RootView: View {
             if store.jobs.isEmpty { store.add() }
             selection = selection ?? openingTab
             DevLog.write("app open: \(store.jobs.count) backups")
-            for w in NSApp.windows where w.contentView != nil {
+            for w in NSApp.windows where w.identifier?.rawValue.hasPrefix("main") == true {   // the main window, never the menu bar's
                 w.backgroundColor = NSColor(Palette.ground)   // the window's own fill, under everything
                 w.setFrameAutosaveName("Archivist main window")   // the height someone drags to is kept across launches
             }
@@ -75,7 +83,9 @@ struct RootView: View {
             #if DEBUG
             DevControl.start(store) { selection = $0 }
             #endif
+            Background.shared.opened()
         }
+        .onDisappear { Background.shared.closed(store) }   // the window closed: menu bar, or quit if so chosen
     }
 }
 
@@ -208,13 +218,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let store = Self.store
-        guard store.anyRunning else { return .terminateNow }
+        guard store.anyRunning else { Background.shared.quitting = true; return .terminateNow }
+        NSApp.activate(ignoringOtherApps: true)   // from the menu bar there is no window: the question comes to the front
         let alert = NSAlert()
         alert.messageText = "A backup is running"
         alert.informativeText = "Stop it and quit? Files being copied right now finish first; the next backup picks up the rest."
         alert.addButton(withTitle: "Keep Backing Up")
         alert.addButton(withTitle: "Stop and Quit")
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        Background.shared.quitting = true
         store.runners.values.forEach { $0.stop() }
         DevLog.write("quit: stopping running backups")
         // Never wait forever (a slow drive kept the old build from quitting at all): quit when
@@ -231,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    /// Closing the window keeps Archivist running: scheduled backups need it open (no background helper).
+    /// Closing the window keeps Archivist running (unless Settings says Quit): Background.closed decides.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 

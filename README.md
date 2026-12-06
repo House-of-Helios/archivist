@@ -24,6 +24,7 @@ House of Helios doesn't pay Apple for a developer account, so macOS doesn't know
 - **Destination:** drop the folder where the backup should live on the right.
 - **Start backup.** The bar along the bottom shows each source and the time left.
 - **⚙️ Settings:** name and picture, a schedule (hourly, daily, weekly, or whenever the destination is connected), and how long to keep earlier versions.
+- **Closing the window** keeps Archivist running in the menu bar 🗃️, so schedules still run. Settings → **When the window closes** → **Quit** turns this off; **Open at login** starts it with your Mac. A Mac that sleeps runs a missed backup when it wakes.
 
 Backing up a whole drive or your home folder needs **Full Disk Access**: System Settings → Privacy & Security → Full Disk Access → turn on Archivist.
 

@@ -116,6 +116,19 @@ enum DevControl {
                 files.append(out.path)
             }
             return files.isEmpty ? ["ok": false, "error": "no window"] : ["ok": true, "files": files]
+        case "close":   // {"cmd":"close"}: the window's close button, as a person presses it
+            guard let w = NSApp.windows.first(where: { $0.isVisible && $0.identifier?.rawValue.hasPrefix("main") == true }) else { return ["ok": false, "error": "no window"] }
+            w.performClose(nil)
+            return ["ok": true]
+        case "background":   // {"cmd":"background"}: what closing left behind
+            if let on = cmd["login"] as? Bool { LoginItem.set(on) }   // {"cmd":"background","login":true}
+            return ["ok": true, "menuShown": Background.shared.menuShown, "icon": MenuBarLabel.icon.isValid,
+                    // what the menu bar really draws: the status item's button
+                    "statusItem": NSApp.windows.filter { String(describing: type(of: $0)).contains("StatusBar") }
+                        .compactMap { ($0.contentView as? NSButton) ?? $0.contentView?.subviews.compactMap { $0 as? NSButton }.first }
+                        .map { "image:\($0.image != nil) title:\($0.title) \($0.attributedTitle.string)" }, "login": LoginItem.on, "dock": NSApp.activationPolicy() == .regular,
+                    "windows": NSApp.windows.filter(\.isVisible).map { w in
+                        "\(type(of: w)) \(w.identifier?.rawValue ?? "") \(Int(w.frame.minX)),\(Int(w.frame.minY)) \(Int(w.frame.width))x\(Int(w.frame.height)) \(w.contentView.map { String(describing: type(of: $0)) } ?? "-")" }]
         case "showSettings":
             guard let j = job(cmd) else { return ["ok": false, "error": "no such job"] }
             select?(j.id)

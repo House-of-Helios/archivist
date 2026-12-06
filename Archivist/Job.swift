@@ -254,6 +254,7 @@ final class JobStore {
     /// The minute clock: scheduled backups and the destinations' look. Owned here, not by the
     /// window, so closing the window (Archivist keeps running for its schedules) does not stop it.
     @ObservationIgnored private var clock: Task<Void, Never>?
+    @ObservationIgnored private var napGuard: NSObjectProtocol?   // held for the app's life: see startClock
     /// Backups whose local folders macOS reported changed since their last count; and the
     /// watchers that report it, one per backup, kept here so every tab is watched, not only the
     /// open one (a network share sends no change notes: JobStore.recheckAfter counts it again).
@@ -281,6 +282,9 @@ final class JobStore {
 
     @MainActor func startClock() {
         guard clock == nil else { return }
+        // With the window closed macOS may nap the app and push the minute's check back by minutes.
+        // The Mac may still sleep; a slot missed while asleep runs on wake.
+        napGuard = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Scheduled backups")
         clock = Task { @MainActor in
             while !Task.isCancelled {
                 self.watchFolders()

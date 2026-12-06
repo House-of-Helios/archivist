@@ -929,7 +929,8 @@ struct SettingsSheet: View {
     var close: () -> Void = {}
     @Environment(JobStore.self) private var store
     @AppStorage("appearance") private var appearance = "system"
-    @Environment(\.colorScheme) private var scheme
+    @AppStorage(Background.key) private var whenClosed = ""
+    @State private var openAtLogin = LoginItem.on
     @State private var name = ""
     @State private var confirmDelete = false
 
@@ -1035,21 +1036,16 @@ struct SettingsSheet: View {
 
                 VStack(spacing: 8) {
                     Text("Appearance").font(Typeface.text(13, .semibold)).foregroundStyle(Palette.soft)
-                    // Drawn here, not the system's segmented control: the chosen one in the app's lavender,
-                    // its words dark in light mode and light in dark mode.
-                    HStack(spacing: 2) {
-                        ForEach([("system", "Follow the Mac"), ("light", "Light"), ("dark", "Dark")], id: \.0) { tag, words in
-                            Button { appearance = tag } label: {
-                                Text(words).font(Typeface.text(13, appearance == tag ? .semibold : .regular))
-                                    .foregroundStyle(appearance == tag ? (scheme == .dark ? Color.white : Color.black) : Palette.ink)
-                                    .padding(.horizontal, 14).padding(.vertical, 5)
-                                    .background(Capsule().fill(appearance == tag ? Palette.accent : .clear))
-                                    .contentShape(Capsule())
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                    .padding(2)
-                    .background(Capsule().fill(Palette.rule.opacity(0.6)))
+                    PillChoice(options: [("system", "Follow the Mac"), ("light", "Light"), ("dark", "Dark")], choice: $appearance)
+                }
+                .frame(maxWidth: .infinity)
+
+                VStack(spacing: 8) {
+                    Text("When the window closes").font(Typeface.text(13, .semibold)).foregroundStyle(Palette.soft)
+                    PillChoice(options: [("keep", "Keep running for schedules"), ("quit", "Quit")],
+                               choice: Binding(get: { whenClosed == "quit" ? "quit" : "keep" }, set: { whenClosed = $0 }))
+                    Toggle("Open at login", isOn: Binding(get: { openAtLogin }, set: { LoginItem.set($0); openAtLogin = LoginItem.on }))
+                        .padding(.top, 4)
                 }
                 .frame(maxWidth: .infinity)
 
@@ -1259,6 +1255,30 @@ struct ScheduleChooser: View {
                 view.edit { $0.schedule = make(c.hour ?? h, c.minute ?? m) }
             }), displayedComponents: .hourAndMinute)
         .labelsHidden().datePickerStyle(.stepperField).fixedSize()   // the Mac's own 12/24-hour clock
+    }
+}
+
+/// A row of choices in a pill, drawn here rather than the system's segmented control: the chosen
+/// one in the app's lavender, its words dark in light mode and light in dark mode.
+struct PillChoice: View {
+    let options: [(tag: String, words: String)]
+    @Binding var choice: String
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.tag) { tag, words in
+                Button { choice = tag } label: {
+                    Text(words).font(Typeface.text(13, choice == tag ? .semibold : .regular))
+                        .foregroundStyle(choice == tag ? (scheme == .dark ? Color.white : Color.black) : Palette.ink)
+                        .padding(.horizontal, 14).padding(.vertical, 5)
+                        .background(Capsule().fill(choice == tag ? Palette.accent : .clear))
+                        .contentShape(Capsule())
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(Capsule().fill(Palette.rule.opacity(0.6)))
     }
 }
 
